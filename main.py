@@ -6,7 +6,7 @@ import platform
 import queue
 import threading
 import tkinter as tk
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from tkinter import messagebox
 
@@ -98,6 +98,9 @@ class ReminderApp:
                 tasks=tasks,
                 task_count=task_count,
                 min_gap_minutes=min_gap,
+                recent_sessions=self.database.get_recent_completed_activities(
+                    now - timedelta(hours=168)
+                ),
             )
         self.database.save_day_plan(
             plan_date=today,

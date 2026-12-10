@@ -96,6 +96,48 @@ class SchedulerTests(unittest.TestCase):
         self.assertLessEqual(len(result), 2)
         self.assertGreaterEqual(len(result), 1)
 
+    def test_recent_completed_upper_body_work_blocks_same_group_tasks(self) -> None:
+        tasks = [
+            Task(1, "Pull-ups", "Pull-ups", "upper body", 2, 1.0, "reps", "upper body", 8.0),
+            Task(2, "Squats", "Squats", "lower body", 2, 1.0, "reps", "lower body", 8.0),
+        ]
+        result = generate_schedule(
+            date(2026, 12, 10), 8 * 60, 12 * 60, [], tasks,
+            task_count=2, min_gap_minutes=30,
+            rng=random.Random(12),
+            recent_sessions=[{
+                "recovery_group": "upper body",
+                "recovery_hours": 8,
+                "completed_at": "2026-12-10T07:00:00",
+            }],
+        )
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].task.name, "Squats")
+
+    def test_same_recovery_group_is_not_scheduled_twice_inside_recovery_window(self) -> None:
+        tasks = [
+            Task(1, "Pull-ups", "Pull-ups", "upper body", 2, 1.0, "reps", "upper body", 8.0),
+            Task(2, "Press-ups", "Press-ups", "upper body", 2, 1.0, "reps", "upper body", 8.0),
+        ]
+        result = generate_schedule(
+            date(2026, 12, 10), 8 * 60, 15 * 60, [], tasks,
+            task_count=2, min_gap_minutes=30, rng=random.Random(5)
+        )
+        self.assertEqual(len(result), 1)
+
+    def test_recovery_rule_allows_task_after_required_period(self) -> None:
+        task = Task(1, "Pull-ups", "Pull-ups", "upper body", 2, 1.0, "reps", "upper body", 6.0)
+        result = generate_schedule(
+            date(2026, 12, 10), 14 * 60, 18 * 60, [], [task],
+            task_count=1, min_gap_minutes=30, rng=random.Random(4),
+            recent_sessions=[{
+                "recovery_group": "upper body",
+                "recovery_hours": 6,
+                "completed_at": "2026-12-10T07:00:00",
+            }],
+        )
+        self.assertEqual(len(result), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -295,8 +295,8 @@ class TaskManagerWindow:
         self.tasks_by_id: dict[int, dict] = {}
         self.window = tk.Toplevel(root)
         self.window.title("Manage tasks — Random Reminder")
-        self.window.geometry("850x520")
-        self.window.minsize(720, 440)
+        self.window.geometry("1080x590")
+        self.window.minsize(900, 500)
         self.window.protocol("WM_DELETE_WINDOW", self.window.destroy)
 
         outer = ttk.Frame(self.window, padding=16)
@@ -313,7 +313,7 @@ class TaskManagerWindow:
 
         table_frame = ttk.Frame(outer)
         table_frame.pack(fill="both", expand=True)
-        columns = ("name", "category", "duration", "metric", "weight", "enabled")
+        columns = ("name", "category", "duration", "metric", "weight", "recovery_group", "recovery", "enabled")
         self.table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
         headings = {
             "name": "Task",
@@ -321,9 +321,12 @@ class TaskManagerWindow:
             "duration": "Duration",
             "metric": "Record on completion",
             "weight": "Selection weight",
+            "recovery_group": "Recovery group",
+            "recovery": "Rest period",
             "enabled": "Status",
         }
-        widths = {"name": 220, "category": 125, "duration": 90, "metric": 135, "weight": 120, "enabled": 90}
+        widths = {"name": 190, "category": 110, "duration": 80, "metric": 120,
+                  "weight": 100, "recovery_group": 140, "recovery": 90, "enabled": 80}
         for column in columns:
             self.table.heading(column, text=headings[column])
             self.table.column(column, width=widths[column], anchor="w" if column in {"name", "category"} else "center")
@@ -374,6 +377,8 @@ class TaskManagerWindow:
                     f"{task['duration_minutes']} min",
                     task.get("tracking_unit") or "—",
                     f"{task['weight']:.1f}",
+                    task.get("recovery_group") or "—",
+                    f"{task.get('recovery_hours', 0):g} h" if task.get("recovery_hours", 0) else "None",
                     "Enabled" if task["enabled"] else "Disabled",
                 ),
             )
@@ -408,8 +413,8 @@ class TaskManagerWindow:
     def _open_editor(self, task: dict | None) -> None:
         dialog = tk.Toplevel(self.window)
         dialog.title("Add task" if task is None else "Edit task")
-        dialog.geometry("500x510")
-        dialog.minsize(460, 480)
+        dialog.geometry("560x640")
+        dialog.minsize(500, 600)
         dialog.transient(self.window)
         dialog.grab_set()
 
@@ -418,6 +423,8 @@ class TaskManagerWindow:
         duration_var = tk.StringVar(value=str(task["duration_minutes"] if task else 5))
         weight_var = tk.StringVar(value=f"{task['weight']:.1f}" if task else "1.0")
         tracking_unit_var = tk.StringVar(value=task.get("tracking_unit", "") if task else "")
+        recovery_group_var = tk.StringVar(value=task.get("recovery_group", "") if task else "")
+        recovery_hours_var = tk.StringVar(value=f"{task.get('recovery_hours', 0):g}" if task else "0")
 
         outer = ttk.Frame(dialog, padding=16)
         outer.pack(fill="both", expand=True)
@@ -465,6 +472,28 @@ class TaskManagerWindow:
             wraplength=450,
         ).pack(anchor="w", pady=(3, 0))
 
+        ttk.Label(outer, text="Recovery group (optional)").pack(anchor="w", pady=(14, 0))
+        recovery_group_entry = ttk.Entry(outer, textvariable=recovery_group_var)
+        recovery_group_entry.pack(fill="x", pady=(3, 0))
+        ttk.Label(
+            outer,
+            text="Activities in the same group avoid overlapping recovery periods. Examples: upper body, lower body, core.",
+            style="Muted.TLabel",
+            wraplength=500,
+        ).pack(anchor="w", pady=(3, 0))
+        recovery_row = ttk.Frame(outer)
+        recovery_row.pack(fill="x", pady=(8, 0))
+        ttk.Label(recovery_row, text="Recovery period (hours)").pack(side="left")
+        tk.Spinbox(
+            recovery_row, from_=0, to=168, increment=1, textvariable=recovery_hours_var, width=8
+        ).pack(side="left", padx=(10, 0))
+        ttk.Label(
+            outer,
+            text="Set to 0 for no recovery restriction. A task is held back until this period has passed after another completed task in the same group.",
+            style="Muted.TLabel",
+            wraplength=500,
+        ).pack(anchor="w", pady=(3, 0))
+
         ttk.Label(
             outer,
             text="A weight of 2.0 makes a task about twice as likely to be chosen as a task weighted 1.0.",
@@ -480,6 +509,7 @@ class TaskManagerWindow:
             try:
                 duration = int(duration_var.get())
                 weight = float(weight_var.get())
+                recovery_hours = float(recovery_hours_var.get())
                 values = (
                     name_var.get(),
                     description.get("1.0", "end-1c"),
@@ -487,6 +517,8 @@ class TaskManagerWindow:
                     duration,
                     weight,
                     tracking_unit_var.get(),
+                    recovery_group_var.get(),
+                    recovery_hours,
                 )
                 if task is None:
                     self.database.add_task(*values)
@@ -677,15 +709,23 @@ class CompletionEntryWindow:
 
 
 class ProgressWindow:
-    """Show recorded results, per-task summaries and recent history."""
+    """Show recorded results, session editing, personal goals and progress charts."""
+
+    GOAL_TYPES = {
+        "Best single result": "best",
+        "Weekly total": "weekly_total",
+        "Sessions per week": "weekly_sessions",
+    }
 
     def __init__(self, root: tk.Tk, database: Database) -> None:
         self.database = database
         self.summaries: dict[str, dict] = {}
+        self.sessions: dict[str, dict] = {}
+        self.goals: dict[int, dict] = {}
         self.window = tk.Toplevel(root)
         self.window.title("Progress & history — Random Reminder")
-        self.window.geometry("1040x720")
-        self.window.minsize(850, 600)
+        self.window.geometry("1120x750")
+        self.window.minsize(920, 640)
         self.window.protocol("WM_DELETE_WINDOW", self.window.withdraw)
 
         outer = ttk.Frame(self.window, padding=18)
@@ -697,17 +737,17 @@ class ProgressWindow:
         ttk.Label(heading, text="Your progress", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             heading,
-            text="See how your results build up across completed tasks.",
+            text="Review sessions, correct results and set targets for your activities.",
             style="Subtitle.TLabel",
         ).pack(anchor="w", pady=(3, 0))
         ttk.Button(header, text="Refresh", command=self.refresh).pack(side="right")
 
-        ttk.Label(outer, text="Tracked activities", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(18, 7))
+        ttk.Label(outer, text="Tracked activities", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(16, 7))
         summary_frame = ttk.Frame(outer)
         summary_frame.pack(fill="x")
         summary_columns = ("task", "metric", "sessions", "total", "average", "best", "last")
         self.summary_table = ttk.Treeview(
-            summary_frame, columns=summary_columns, show="headings", height=7, selectmode="browse"
+            summary_frame, columns=summary_columns, show="headings", height=5, selectmode="browse"
         )
         headings = {
             "task": "Activity", "metric": "Metric", "sessions": "Sessions",
@@ -720,19 +760,42 @@ class ProgressWindow:
         self.summary_table.pack(fill="x")
         self.summary_table.bind("<<TreeviewSelect>>", lambda _event: self._show_selected())
 
+        goal_panel = ttk.Frame(outer, padding=10, style="Card.TFrame")
+        goal_panel.pack(fill="x", pady=(10, 0))
+        goal_header = ttk.Frame(goal_panel, style="Card.TFrame")
+        goal_header.pack(fill="x")
+        self.goal_info = ttk.Label(
+            goal_header, text="Select an activity to view or set a personal goal.", style="Muted.TLabel"
+        )
+        self.goal_info.pack(side="left", fill="x", expand=True)
+        self.goal_add_button = ttk.Button(goal_header, text="Set goal", command=self._set_goal)
+        self.goal_add_button.pack(side="right")
+        self.goal_remove_button = ttk.Button(goal_header, text="Remove goal", command=self._remove_goal)
+        self.goal_remove_button.pack(side="right", padx=(0, 7))
+        self.goal_progress = ttk.Progressbar(goal_panel, maximum=100, mode="determinate", style="Blue.Horizontal.TProgressbar")
+        self.goal_progress.pack(fill="x", pady=(8, 0))
+
         lower = ttk.Frame(outer)
-        lower.pack(fill="both", expand=True, pady=(16, 0))
+        lower.pack(fill="both", expand=True, pady=(14, 0))
         history_panel = ttk.Frame(lower)
         history_panel.pack(side="left", fill="both", expand=True)
         ttk.Label(history_panel, text="Recent sessions", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 7))
-        history_columns = ("date", "time", "result")
+        history_columns = ("date", "time", "result", "notes", "source")
         self.history_table = ttk.Treeview(history_panel, columns=history_columns, show="headings", height=9)
         for column, heading_text, width in (
-            ("date", "Date", 120), ("time", "Time", 90), ("result", "Result", 130)
+            ("date", "Date", 105), ("time", "Time", 75), ("result", "Result", 115),
+            ("notes", "Notes", 150), ("source", "Source", 80)
         ):
             self.history_table.heading(column, text=heading_text)
-            self.history_table.column(column, width=width, anchor="center")
+            self.history_table.column(column, width=width, anchor="w" if column == "notes" else "center")
         self.history_table.pack(fill="both", expand=True)
+        self.history_table.bind("<Double-1>", lambda _event: self._edit_session())
+
+        session_actions = ttk.Frame(history_panel)
+        session_actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(session_actions, text="Add session", style="Accent.TButton", command=self._add_manual_session).pack(side="left")
+        ttk.Button(session_actions, text="Edit selected", command=self._edit_session).pack(side="left", padx=(7, 0))
+        ttk.Button(session_actions, text="Delete selected", command=self._delete_session).pack(side="left", padx=(7, 0))
 
         chart_panel = ttk.Frame(lower)
         chart_panel.pack(side="left", fill="both", expand=True, padx=(16, 0))
@@ -748,9 +811,9 @@ class ProgressWindow:
             outer,
             text="No results recorded yet. Complete a tracked task and enter your result to start building your history.",
             style="Muted.TLabel",
-            wraplength=900,
+            wraplength=1000,
         )
-        self.empty_label.pack(anchor="w", pady=(12, 0))
+        self.empty_label.pack(anchor="w", pady=(10, 0))
 
         apply_window_theme(self.window)
         self.refresh()
@@ -767,6 +830,7 @@ class ProgressWindow:
         summaries = self.database.get_tracked_task_summaries()
         previous = self.summary_table.selection()
         previous_key = previous[0] if previous else None
+        self.goals = {int(goal["task_template_id"]): goal for goal in self.database.get_task_goals()}
         for item in self.summary_table.get_children():
             self.summary_table.delete(item)
         self.summaries.clear()
@@ -785,7 +849,7 @@ class ProgressWindow:
         self.empty_label.configure(
             text=(
                 "No results recorded yet. Complete a tracked task and enter your result to start building your history."
-                if not summaries else "Select an activity above to see individual sessions and its progress chart."
+                if not summaries else "Select an activity to review its sessions, edit results or set a goal."
             )
         )
         if previous_key and self.summary_table.exists(previous_key):
@@ -798,44 +862,224 @@ class ProgressWindow:
         else:
             self._clear_history()
 
+    def _selected_summary(self) -> dict | None:
+        selection = self.summary_table.selection()
+        return self.summaries.get(selection[0]) if selection else None
+
     def _clear_history(self) -> None:
         for item in self.history_table.get_children():
             self.history_table.delete(item)
+        self.sessions.clear()
         self.chart.delete("all")
         self.chart_title.configure(text="Progress over time")
+        self.goal_info.configure(text="Select an activity to view or set a personal goal.")
+        self.goal_progress.configure(value=0)
+        self.goal_add_button.configure(state="disabled")
+        self.goal_remove_button.configure(state="disabled")
 
     def _show_selected(self) -> None:
-        selection = self.summary_table.selection()
-        if not selection:
-            self._clear_history()
-            return
-        summary = self.summaries.get(selection[0])
+        summary = self._selected_summary()
         if not summary:
             self._clear_history()
             return
-        history = self.database.get_task_result_history(summary["name"], summary["tracking_unit"])
+        history = self.database.get_task_result_history(summary["name"], summary["tracking_unit"], summary.get("task_template_id"))
         for item in self.history_table.get_children():
             self.history_table.delete(item)
-        for index, session in enumerate(history):
-            completed_text = session["completed_at"] or session["scheduled_at"]
-            completed = datetime.fromisoformat(completed_text)
+        self.sessions.clear()
+        for session in history:
+            session_id = str(session["session_id"])
+            self.sessions[session_id] = session
+            completed = datetime.fromisoformat(session["completed_at"])
+            note = session.get("notes", "")
             self.history_table.insert(
-                "", "end", iid=str(index),
-                values=(completed.strftime("%d %b %Y"), completed.strftime("%H:%M"),
-                        f"{self._number(session['result_value'])} {session['tracking_unit']}"),
+                "", "end", iid=session_id,
+                values=(
+                    completed.strftime("%d %b %Y"), completed.strftime("%H:%M"),
+                    f"{self._number(session['result_value'])} {session['tracking_unit']}",
+                    note[:32] + ("…" if len(note) > 32 else ""),
+                    "Manual" if session.get("source") == "manual" else "Reminder",
+                ),
             )
         self.chart_title.configure(text=f"{summary['name']} — {summary['tracking_unit']}")
         self._draw_chart(history)
+        self._show_goal(summary)
+
+    def _show_goal(self, summary: dict) -> None:
+        task_id = summary.get("task_template_id")
+        goal = self.goals.get(int(task_id)) if task_id is not None else None
+        if task_id is None:
+            self.goal_info.configure(text="This task template no longer exists, so a new goal cannot be set.")
+            self.goal_progress.configure(value=0)
+            self.goal_add_button.configure(state="disabled")
+            self.goal_remove_button.configure(state="disabled")
+            return
+        self.goal_add_button.configure(state="normal")
+        if not goal:
+            self.goal_info.configure(text=f"No goal set for {summary['name']}. Set a personal target to track progress.")
+            self.goal_progress.configure(value=0)
+            self.goal_remove_button.configure(state="disabled")
+            return
+        self.goal_remove_button.configure(state="normal")
+        current = self.database.get_task_goal_progress(int(task_id), goal["goal_type"])
+        target = float(goal["target_value"])
+        percent = min(100.0, current / target * 100.0)
+        goal_names = {"best": "Best single result", "weekly_total": "Weekly total", "weekly_sessions": "Sessions this week"}
+        unit = "sessions" if goal["goal_type"] == "weekly_sessions" else summary["tracking_unit"]
+        self.goal_info.configure(
+            text=f"{goal_names[goal['goal_type']]}: {self._number(current)} / {self._number(target)} {unit}  •  {percent:.0f}%"
+            + ("  •  Goal reached!" if current >= target else "")
+        )
+        self.goal_progress.configure(value=percent)
+
+    def _edit_session(self) -> None:
+        selection = self.history_table.selection()
+        if not selection:
+            messagebox.showinfo("Select a session", "Select a session to edit first.", parent=self.window)
+            return
+        session = self.sessions.get(selection[0])
+        if not session:
+            return
+        self._open_session_editor(session=session)
+
+    def _add_manual_session(self) -> None:
+        summary = self._selected_summary()
+        if not summary or summary.get("task_template_id") is None:
+            messagebox.showinfo("Select an activity", "Select an activity with a saved task template first.", parent=self.window)
+            return
+        self._open_session_editor(task=summary)
+
+    def _open_session_editor(self, session: dict | None = None, task: dict | None = None) -> None:
+        is_edit = session is not None
+        dialog = tk.Toplevel(self.window)
+        title = "Edit session" if is_edit else f"Add {task['name']} session"
+        dialog.title(title)
+        dialog.geometry("480x390")
+        dialog.minsize(440, 360)
+        dialog.transient(self.window)
+        dialog.grab_set()
+
+        unit = session["tracking_unit"] if is_edit else task["tracking_unit"]
+        value_var = tk.StringVar(value=self._number(session["result_value"]) if is_edit else "")
+        date_var = tk.StringVar(value=datetime.fromisoformat(session["completed_at"]).strftime("%Y-%m-%d %H:%M") if is_edit else datetime.now().strftime("%Y-%m-%d %H:%M"))
+        outer = ttk.Frame(dialog, padding=18)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text=title, style="Title.TLabel").pack(anchor="w")
+        ttk.Label(outer, text=f"Result ({unit})").pack(anchor="w", pady=(12, 3))
+        value_entry = ttk.Entry(outer, textvariable=value_var, font=("Segoe UI", 13, "bold"))
+        value_entry.pack(fill="x")
+        ttk.Label(outer, text="Date and time (YYYY-MM-DD HH:MM)").pack(anchor="w", pady=(10, 3))
+        date_entry = ttk.Entry(outer, textvariable=date_var)
+        date_entry.pack(fill="x")
+        ttk.Label(outer, text="Notes (optional)").pack(anchor="w", pady=(10, 3))
+        notes = tk.Text(outer, height=4, wrap="word")
+        notes.pack(fill="both", expand=True)
+        if is_edit:
+            notes.insert("1.0", session.get("notes", ""))
+
+        buttons = ttk.Frame(outer)
+        buttons.pack(fill="x", pady=(12, 0))
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
+
+        def save() -> None:
+            try:
+                value = float(value_var.get().strip().replace(",", "."))
+                completed_at = datetime.strptime(date_var.get().strip(), "%Y-%m-%d %H:%M")
+                note_text = notes.get("1.0", "end-1c")
+                if is_edit:
+                    self.database.update_session(int(session["session_id"]), value, note_text, completed_at)
+                else:
+                    self.database.add_manual_session(int(task["task_template_id"]), value, completed_at, note_text)
+            except (ValueError, TypeError) as exc:
+                messagebox.showerror("Check the session details", str(exc), parent=dialog)
+                return
+            except KeyError as exc:
+                messagebox.showerror("Session or task not found", str(exc), parent=dialog)
+                return
+            dialog.destroy()
+            self.refresh()
+
+        ttk.Button(buttons, text="Save session", style="Accent.TButton", command=save).pack(side="right", padx=(0, 8))
+        apply_window_theme(dialog)
+        value_entry.focus_set()
+
+    def _delete_session(self) -> None:
+        selection = self.history_table.selection()
+        if not selection:
+            messagebox.showinfo("Select a session", "Select a session to delete first.", parent=self.window)
+            return
+        session = self.sessions.get(selection[0])
+        if not session:
+            return
+        if not messagebox.askyesno(
+            "Delete session?",
+            f"Remove the recorded {session['result_value']:g} {session['tracking_unit']} result for {session['name']}?",
+            parent=self.window,
+        ):
+            return
+        self.database.delete_session(int(session["session_id"]))
+        self.refresh()
+
+    def _set_goal(self) -> None:
+        summary = self._selected_summary()
+        if not summary or summary.get("task_template_id") is None:
+            return
+        task_id = int(summary["task_template_id"])
+        existing = self.goals.get(task_id)
+        dialog = tk.Toplevel(self.window)
+        dialog.title(f"Set goal — {summary['name']}")
+        dialog.geometry("460x300")
+        dialog.resizable(False, False)
+        dialog.transient(self.window)
+        dialog.grab_set()
+
+        goal_label_to_type = dict(self.GOAL_TYPES)
+        default_type = next((label for label, kind in goal_label_to_type.items() if existing and kind == existing["goal_type"]), "Best single result")
+        goal_type_var = tk.StringVar(value=default_type)
+        target_var = tk.StringVar(value=self._number(existing["target_value"]) if existing else "")
+        outer = ttk.Frame(dialog, padding=18)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text=f"Goal for {summary['name']}", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(outer, text="Goal type").pack(anchor="w", pady=(12, 3))
+        type_box = ttk.Combobox(outer, textvariable=goal_type_var, values=list(goal_label_to_type), state="readonly")
+        type_box.pack(fill="x")
+        unit_text = "sessions per week" if goal_label_to_type[default_type] == "weekly_sessions" else summary["tracking_unit"]
+        unit_label = ttk.Label(outer, text=f"Target ({unit_text})", style="Muted.TLabel")
+        unit_label.pack(anchor="w", pady=(10, 3))
+        ttk.Entry(outer, textvariable=target_var).pack(fill="x")
+
+        def update_unit(_event=None) -> None:
+            kind = goal_label_to_type[goal_type_var.get()]
+            unit = "sessions per week" if kind == "weekly_sessions" else summary["tracking_unit"]
+            unit_label.configure(text=f"Target ({unit})")
+        type_box.bind("<<ComboboxSelected>>", update_unit)
+
+        buttons = ttk.Frame(outer)
+        buttons.pack(fill="x", side="bottom", pady=(16, 0))
+        ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
+        def save() -> None:
+            try:
+                self.database.set_task_goal(task_id, goal_label_to_type[goal_type_var.get()], float(target_var.get()))
+            except (ValueError, KeyError) as exc:
+                messagebox.showerror("Check the goal", str(exc), parent=dialog)
+                return
+            dialog.destroy()
+            self.refresh()
+        ttk.Button(buttons, text="Save goal", style="Accent.TButton", command=save).pack(side="right", padx=(0, 8))
+        apply_window_theme(dialog)
+
+    def _remove_goal(self) -> None:
+        summary = self._selected_summary()
+        if not summary or summary.get("task_template_id") is None:
+            return
+        self.database.delete_task_goal(int(summary["task_template_id"]))
+        self.refresh()
 
     def _draw_chart(self, history: list[dict] | None = None) -> None:
         if history is None:
-            selection = self.summary_table.selection()
-            if not selection:
-                return
-            summary = self.summaries.get(selection[0])
+            summary = self._selected_summary()
             if not summary:
                 return
-            history = self.database.get_task_result_history(summary["name"], summary["tracking_unit"])
+            history = self.database.get_task_result_history(summary["name"], summary["tracking_unit"], summary.get("task_template_id"))
 
         self.chart.delete("all")
         width = max(self.chart.winfo_width(), 300)

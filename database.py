@@ -67,6 +67,8 @@ class Database:
                     duration_minutes INTEGER NOT NULL,
                     weight REAL NOT NULL DEFAULT 1.0,
                     tracking_unit TEXT NOT NULL DEFAULT '',
+                    recovery_group TEXT NOT NULL DEFAULT '',
+                    recovery_hours REAL NOT NULL DEFAULT 0,
                     enabled INTEGER NOT NULL DEFAULT 1
                 );
 
@@ -80,6 +82,8 @@ class Database:
                     category TEXT NOT NULL,
                     duration_minutes INTEGER NOT NULL,
                     tracking_unit TEXT NOT NULL DEFAULT '',
+                    recovery_group TEXT NOT NULL DEFAULT '',
+                    recovery_hours REAL NOT NULL DEFAULT 0,
                     result_value REAL,
                     status TEXT NOT NULL DEFAULT 'pending',
                     snoozed_count INTEGER NOT NULL DEFAULT 0,
@@ -90,6 +94,35 @@ class Database:
                     FOREIGN KEY(template_id) REFERENCES task_templates(id) ON DELETE SET NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS activity_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    reminder_id INTEGER UNIQUE,
+                    task_template_id INTEGER,
+                    task_name TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    tracking_unit TEXT NOT NULL,
+                    recovery_group TEXT NOT NULL DEFAULT '',
+                    recovery_hours REAL NOT NULL DEFAULT 0,
+                    result_value REAL NOT NULL,
+                    completed_at TEXT NOT NULL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'reminder',
+                    FOREIGN KEY(reminder_id) REFERENCES reminders(id) ON DELETE CASCADE,
+                    FOREIGN KEY(task_template_id) REFERENCES task_templates(id) ON DELETE SET NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS task_goals (
+                    task_template_id INTEGER PRIMARY KEY,
+                    goal_type TEXT NOT NULL,
+                    target_value REAL NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(task_template_id) REFERENCES task_templates(id) ON DELETE CASCADE
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_sessions_task_date
+                    ON activity_sessions(task_template_id, completed_at);
+                CREATE INDEX IF NOT EXISTS idx_sessions_name_unit
+                    ON activity_sessions(task_name, tracking_unit, completed_at);
                 CREATE INDEX IF NOT EXISTS idx_reminders_due
                     ON reminders(status, scheduled_at);
                 CREATE INDEX IF NOT EXISTS idx_reminders_date
@@ -123,6 +156,24 @@ class Database:
                     ],
                 )
 
+            task_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(task_templates)").fetchall()
+            }
+            if "recovery_group" not in task_columns:
+                connection.execute("ALTER TABLE task_templates ADD COLUMN recovery_group TEXT NOT NULL DEFAULT ''")
+            if "recovery_hours" not in task_columns:
+                connection.execute("ALTER TABLE task_templates ADD COLUMN recovery_hours REAL NOT NULL DEFAULT 0")
+                # Sensible defaults for the built-in exercises. These can be changed per task.
+                connection.executemany(
+                    "UPDATE task_templates SET recovery_group=?, recovery_hours=? WHERE name=? AND recovery_group=''",
+                    [
+                        ("upper body", 8.0, "Pull-ups"),
+                        ("upper body", 8.0, "Press-ups"),
+                        ("lower body", 8.0, "Bodyweight squats"),
+                        ("core", 4.0, "Plank"),
+                    ],
+                )
+
             reminder_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(reminders)").fetchall()
             }
@@ -142,16 +193,43 @@ class Database:
                 )
             if "result_value" not in reminder_columns:
                 connection.execute("ALTER TABLE reminders ADD COLUMN result_value REAL")
+            if "recovery_group" not in reminder_columns:
+                connection.execute("ALTER TABLE reminders ADD COLUMN recovery_group TEXT NOT NULL DEFAULT ''")
+                connection.execute(
+                    """UPDATE reminders SET recovery_group = COALESCE(
+                           (SELECT recovery_group FROM task_templates WHERE task_templates.id=reminders.template_id), ''
+                       ) WHERE recovery_group=''"""
+                )
+            if "recovery_hours" not in reminder_columns:
+                connection.execute("ALTER TABLE reminders ADD COLUMN recovery_hours REAL NOT NULL DEFAULT 0")
+                connection.execute(
+                    """UPDATE reminders SET recovery_hours = COALESCE(
+                           (SELECT recovery_hours FROM task_templates WHERE task_templates.id=reminders.template_id), 0
+                       ) WHERE recovery_hours=0"""
+                )
+
+            # Import results recorded by the previous version into the standalone
+            # session table. INSERT OR IGNORE makes this safe to run on every launch.
+            connection.execute(
+                """INSERT OR IGNORE INTO activity_sessions
+                   (reminder_id, task_template_id, task_name, category, tracking_unit,
+                    recovery_group, recovery_hours, result_value, completed_at, notes, source)
+                   SELECT id, template_id, name, category, tracking_unit, recovery_group,
+                          recovery_hours, result_value, COALESCE(completed_at, scheduled_at), '', 'reminder'
+                   FROM reminders
+                   WHERE status='completed' AND result_value IS NOT NULL AND tracking_unit <> ''"""
+            )
 
             existing = connection.execute("SELECT COUNT(*) FROM task_templates").fetchone()[0]
             if existing == 0:
                 connection.executemany(
                     """INSERT INTO task_templates
-                       (name, description, category, duration_minutes, weight, tracking_unit, enabled)
-                       VALUES (?, ?, ?, ?, ?, ?, 1)""",
+                       (name, description, category, duration_minutes, weight, tracking_unit,
+                        recovery_group, recovery_hours, enabled)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
                     [
                         (task.name, task.description, task.category, task.duration_minutes,
-                         task.weight, task.tracking_unit)
+                         task.weight, task.tracking_unit, task.recovery_group, task.recovery_hours)
                         for task in DEFAULT_TASKS
                     ],
                 )
@@ -179,7 +257,8 @@ class Database:
     def get_enabled_tasks(self) -> list[Task]:
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT id, name, description, category, duration_minutes, weight, tracking_unit
+                """SELECT id, name, description, category, duration_minutes, weight, tracking_unit,
+                          recovery_group, recovery_hours
                    FROM task_templates WHERE enabled = 1 ORDER BY id"""
             ).fetchall()
         return [
@@ -191,6 +270,8 @@ class Database:
                 duration_minutes=row["duration_minutes"],
                 weight=row["weight"],
                 tracking_unit=row["tracking_unit"],
+                recovery_group=row["recovery_group"],
+                recovery_hours=row["recovery_hours"],
             )
             for row in rows
         ]
@@ -200,7 +281,7 @@ class Database:
         with self._connect() as connection:
             rows = connection.execute(
                 """SELECT id, name, description, category, duration_minutes, weight,
-                          tracking_unit, enabled
+                          tracking_unit, recovery_group, recovery_hours, enabled
                    FROM task_templates ORDER BY category COLLATE NOCASE, name COLLATE NOCASE"""
             ).fetchall()
         return [dict(row) for row in rows]
@@ -208,12 +289,13 @@ class Database:
     @staticmethod
     def _validate_task_fields(
         name: str, description: str, category: str, duration_minutes: int,
-        weight: float, tracking_unit: str = ""
-    ) -> tuple[str, str, str, int, float, str]:
+        weight: float, tracking_unit: str = "", recovery_group: str = "", recovery_hours: float = 0.0
+    ) -> tuple[str, str, str, int, float, str, str, float]:
         name = name.strip()
         description = description.strip()
         category = category.strip()
         tracking_unit = tracking_unit.strip().lower()
+        recovery_group = recovery_group.strip().lower()
         if not name:
             raise ValueError("Enter a task name.")
         if len(name) > 80:
@@ -239,7 +321,19 @@ class Database:
             raise ValueError("Tracking units must be 24 characters or fewer.")
         if any(not (character.isalnum() or character in " -_./") for character in tracking_unit):
             raise ValueError("Tracking units can contain letters, numbers, spaces, hyphens, underscores, dots or slashes.")
-        return name, description, category, duration, selection_weight, tracking_unit
+        if len(recovery_group) > 40:
+            raise ValueError("Recovery groups must be 40 characters or fewer.")
+        if any(not (character.isalnum() or character in " -_./") for character in recovery_group):
+            raise ValueError("Recovery groups can contain letters, numbers, spaces, hyphens, underscores, dots or slashes.")
+        try:
+            recovery = float(recovery_hours)
+        except (TypeError, ValueError):
+            raise ValueError("Recovery hours must be a number.") from None
+        if not math.isfinite(recovery) or not 0 <= recovery <= 168:
+            raise ValueError("Recovery hours must be between 0 and 168.")
+        if recovery > 0 and not recovery_group:
+            raise ValueError("Enter a recovery group when using a recovery period.")
+        return name, description, category, duration, selection_weight, tracking_unit, recovery_group, recovery
 
     def add_task(
         self,
@@ -249,14 +343,20 @@ class Database:
         duration_minutes: int,
         weight: float = 1.0,
         tracking_unit: str = "",
+        recovery_group: str = "",
+        recovery_hours: float = 0.0,
     ) -> int:
         """Create an enabled task template and return its database ID."""
-        fields = self._validate_task_fields(name, description, category, duration_minutes, weight, tracking_unit)
+        fields = self._validate_task_fields(
+            name, description, category, duration_minutes, weight, tracking_unit,
+            recovery_group, recovery_hours
+        )
         with self._connect() as connection:
             cursor = connection.execute(
                 """INSERT INTO task_templates
-                   (name, description, category, duration_minutes, weight, tracking_unit, enabled)
-                   VALUES (?, ?, ?, ?, ?, ?, 1)""",
+                   (name, description, category, duration_minutes, weight, tracking_unit,
+                    recovery_group, recovery_hours, enabled)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
                 fields,
             )
             return int(cursor.lastrowid)
@@ -270,15 +370,19 @@ class Database:
         duration_minutes: int,
         weight: float,
         tracking_unit: str = "",
+        recovery_group: str = "",
+        recovery_hours: float = 0.0,
     ) -> None:
         """Update a task template without altering reminders already generated."""
         fields = self._validate_task_fields(
-            name, description, category, duration_minutes, weight, tracking_unit
+            name, description, category, duration_minutes, weight, tracking_unit,
+            recovery_group, recovery_hours
         )
         with self._connect() as connection:
             cursor = connection.execute(
                 """UPDATE task_templates
-                   SET name=?, description=?, category=?, duration_minutes=?, weight=?, tracking_unit=?
+                   SET name=?, description=?, category=?, duration_minutes=?, weight=?, tracking_unit=?,
+                       recovery_group=?, recovery_hours=?
                    WHERE id=?""",
                 (*fields, int(task_id)),
             )
@@ -356,8 +460,9 @@ class Database:
             connection.executemany(
                 """INSERT INTO reminders
                    (plan_date, scheduled_at, template_id, name, description, category,
-                    duration_minutes, tracking_unit, status, snoozed_count, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)""",
+                    duration_minutes, tracking_unit, recovery_group, recovery_hours,
+                    status, snoozed_count, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)""",
                 [
                     (
                         date_text,
@@ -368,6 +473,8 @@ class Database:
                         item.task.category,
                         item.task.duration_minutes,
                         item.task.tracking_unit,
+                        item.task.recovery_group,
+                        item.task.recovery_hours,
                         now_text,
                     )
                     for item in scheduled_tasks
@@ -429,11 +536,33 @@ class Database:
         now_text = now.isoformat(timespec="seconds")
         with self._connect() as connection:
             if action == "complete":
+                reminder = connection.execute(
+                    "SELECT * FROM reminders WHERE id=? AND status IN ('pending', 'notified')",
+                    (int(reminder_id),),
+                ).fetchone()
+                if reminder is None:
+                    return
                 connection.execute(
                     """UPDATE reminders SET status='completed', completed_at=?, result_value=?
                        WHERE id=? AND status IN ('pending', 'notified')""",
                     (now_text, result_value, reminder_id),
                 )
+                if result_value is not None and reminder["tracking_unit"]:
+                    connection.execute(
+                        """INSERT INTO activity_sessions
+                           (reminder_id, task_template_id, task_name, category, tracking_unit,
+                            recovery_group, recovery_hours, result_value, completed_at, notes, source)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'reminder')
+                           ON CONFLICT(reminder_id) DO UPDATE SET
+                             task_template_id=excluded.task_template_id,
+                             task_name=excluded.task_name, category=excluded.category,
+                             tracking_unit=excluded.tracking_unit,
+                             recovery_group=excluded.recovery_group, recovery_hours=excluded.recovery_hours,
+                             result_value=excluded.result_value, completed_at=excluded.completed_at""",
+                        (reminder_id, reminder["template_id"], reminder["name"], reminder["category"],
+                         reminder["tracking_unit"], reminder["recovery_group"], reminder["recovery_hours"],
+                         result_value, now_text),
+                    )
             elif action == "skip":
                 connection.execute(
                     """UPDATE reminders SET status='skipped'
@@ -458,35 +587,229 @@ class Database:
         return dict(row) if row else None
 
     def get_tracked_task_summaries(self) -> list[dict]:
-        """Return performance summaries for tracked tasks with recorded results."""
+        """Return summaries grouped by task template, preserving history after task renames."""
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT name, category, tracking_unit,
+                """SELECT s.task_template_id, COALESCE(t.name, s.task_name) AS name,
+                          MAX(s.category) AS category, s.tracking_unit,
                           COUNT(*) AS sessions,
-                          SUM(result_value) AS total_value,
-                          AVG(result_value) AS average_value,
-                          MAX(result_value) AS best_value,
-                          MAX(completed_at) AS last_completed_at
-                   FROM reminders
-                   WHERE status='completed' AND result_value IS NOT NULL AND tracking_unit <> ''
-                   GROUP BY name, category, tracking_unit
+                          SUM(s.result_value) AS total_value,
+                          AVG(s.result_value) AS average_value,
+                          MAX(s.result_value) AS best_value,
+                          MAX(s.completed_at) AS last_completed_at
+                   FROM activity_sessions s
+                   LEFT JOIN task_templates t ON t.id=s.task_template_id
+                   GROUP BY s.task_template_id, s.tracking_unit,
+                            CASE WHEN s.task_template_id IS NULL THEN s.task_name ELSE '' END,
+                            t.name
                    ORDER BY name COLLATE NOCASE"""
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def get_task_result_history(self, name: str, tracking_unit: str) -> list[dict]:
-        """Return recorded results for one task, newest first."""
+    def get_task_result_history(
+        self, name: str, tracking_unit: str, task_template_id: int | None = None
+    ) -> list[dict]:
+        """Return recorded results for one task, newest first.
+
+        When a template ID is supplied, use it as the stable identity so previous
+        entries remain together after the user renames the task.
+        """
+        with self._connect() as connection:
+            if task_template_id is not None:
+                rows = connection.execute(
+                    """SELECT id AS session_id, reminder_id, task_template_id, task_name AS name,
+                              category, recovery_group, recovery_hours, plan_date, completed_at,
+                              result_value, tracking_unit, notes, source
+                       FROM activity_sessions
+                       LEFT JOIN (SELECT id AS reminder_key, plan_date FROM reminders) AS reminder_dates
+                         ON activity_sessions.reminder_id = reminder_dates.reminder_key
+                       WHERE task_template_id=? AND tracking_unit=?
+                       ORDER BY completed_at DESC, id DESC LIMIT 200""",
+                    (int(task_template_id), tracking_unit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """SELECT id AS session_id, reminder_id, task_template_id, task_name AS name,
+                              category, recovery_group, recovery_hours, plan_date, completed_at,
+                              result_value, tracking_unit, notes, source
+                       FROM activity_sessions
+                       LEFT JOIN (SELECT id AS reminder_key, plan_date FROM reminders) AS reminder_dates
+                         ON activity_sessions.reminder_id = reminder_dates.reminder_key
+                       WHERE task_name=? AND tracking_unit=?
+                       ORDER BY completed_at DESC, id DESC LIMIT 200""",
+                    (name, tracking_unit),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_session(
+        self, session_id: int, result_value: float, notes: str = "",
+        completed_at: datetime | None = None
+    ) -> None:
+        """Correct a previously logged result, date/time and notes."""
+        try:
+            value = float(result_value)
+        except (TypeError, ValueError):
+            raise ValueError("A recorded result must be a non-negative number.") from None
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("A recorded result must be a non-negative number.")
+        notes = (notes or "").strip()
+        if len(notes) > 1000:
+            raise ValueError("Session notes must be 1000 characters or fewer.")
+        completed_at = completed_at or datetime.now()
+        completed_text = completed_at.isoformat(timespec="seconds")
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT reminder_id FROM activity_sessions WHERE id=?", (int(session_id),)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Session {session_id} does not exist.")
+            connection.execute(
+                "UPDATE activity_sessions SET result_value=?, notes=?, completed_at=? WHERE id=?",
+                (value, notes, completed_text, int(session_id)),
+            )
+            if row["reminder_id"] is not None:
+                connection.execute(
+                    "UPDATE reminders SET result_value=?, completed_at=? WHERE id=?",
+                    (value, completed_text, row["reminder_id"]),
+                )
+
+    def delete_session(self, session_id: int) -> None:
+        """Remove a result from progress without deleting its completed reminder."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT reminder_id FROM activity_sessions WHERE id=?", (int(session_id),)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Session {session_id} does not exist.")
+            if row["reminder_id"] is not None:
+                connection.execute(
+                    "UPDATE reminders SET result_value=NULL WHERE id=?", (row["reminder_id"],)
+                )
+            connection.execute("DELETE FROM activity_sessions WHERE id=?", (int(session_id),))
+
+    def add_manual_session(
+        self, task_template_id: int, result_value: float, completed_at: datetime | None = None,
+        notes: str = ""
+    ) -> int:
+        """Log a completed tracked activity that was not created by a reminder."""
+        try:
+            value = float(result_value)
+        except (TypeError, ValueError):
+            raise ValueError("A recorded result must be a non-negative number.") from None
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("A recorded result must be a non-negative number.")
+        notes = (notes or "").strip()
+        if len(notes) > 1000:
+            raise ValueError("Session notes must be 1000 characters or fewer.")
+        completed_at = completed_at or datetime.now()
+        with self._connect() as connection:
+            task = connection.execute(
+                """SELECT id, name, category, tracking_unit, recovery_group, recovery_hours
+                   FROM task_templates WHERE id=?""", (int(task_template_id),)
+            ).fetchone()
+            if task is None:
+                raise KeyError(f"Task {task_template_id} does not exist.")
+            if not task["tracking_unit"]:
+                raise ValueError("This task does not have a result metric configured.")
+            cursor = connection.execute(
+                """INSERT INTO activity_sessions
+                   (reminder_id, task_template_id, task_name, category, tracking_unit,
+                    recovery_group, recovery_hours, result_value, completed_at, notes, source)
+                   VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual')""",
+                (task["id"], task["name"], task["category"], task["tracking_unit"],
+                 task["recovery_group"], task["recovery_hours"], value,
+                 completed_at.isoformat(timespec="seconds"), notes),
+            )
+            return int(cursor.lastrowid)
+
+    def set_task_goal(self, task_template_id: int, goal_type: str, target_value: float) -> None:
+        """Create or update one personal goal for a tracked task."""
+        if goal_type not in {"best", "weekly_total", "weekly_sessions"}:
+            raise ValueError("Choose a valid goal type.")
+        try:
+            target = float(target_value)
+        except (TypeError, ValueError):
+            raise ValueError("Goal target must be a positive number.") from None
+        if not math.isfinite(target) or target <= 0:
+            raise ValueError("Goal target must be a positive number.")
+        if goal_type == "weekly_sessions" and not target.is_integer():
+            raise ValueError("Weekly session goals must be a whole number.")
+        with self._connect() as connection:
+            task = connection.execute(
+                "SELECT tracking_unit FROM task_templates WHERE id=?", (int(task_template_id),)
+            ).fetchone()
+            if task is None:
+                raise KeyError(f"Task {task_template_id} does not exist.")
+            if not task["tracking_unit"]:
+                raise ValueError("Configure a result metric for this task before setting a goal.")
+            connection.execute(
+                """INSERT INTO task_goals (task_template_id, goal_type, target_value, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(task_template_id) DO UPDATE SET
+                     goal_type=excluded.goal_type, target_value=excluded.target_value,
+                     updated_at=excluded.updated_at""",
+                (int(task_template_id), goal_type, target, datetime.now().isoformat(timespec="seconds")),
+            )
+
+    def delete_task_goal(self, task_template_id: int) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM task_goals WHERE task_template_id=?", (int(task_template_id),))
+
+    def get_task_goals(self) -> list[dict]:
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT plan_date, scheduled_at, completed_at, result_value,
-                          tracking_unit, category
-                   FROM reminders
-                   WHERE name=? AND tracking_unit=? AND status='completed'
-                     AND result_value IS NOT NULL
-                   ORDER BY completed_at DESC, id DESC LIMIT 100""",
-                (name, tracking_unit),
+                """SELECT g.task_template_id, g.goal_type, g.target_value, t.name, t.tracking_unit
+                   FROM task_goals g JOIN task_templates t ON t.id=g.task_template_id
+                   ORDER BY t.name COLLATE NOCASE"""
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_task_goal_progress(self, task_template_id: int, goal_type: str, now: datetime | None = None) -> float:
+        now = now or datetime.now()
+        with self._connect() as connection:
+            if goal_type == "best":
+                row = connection.execute(
+                    """SELECT COALESCE(MAX(result_value), 0) FROM activity_sessions
+                       WHERE task_template_id=? AND completed_at<=?""",
+                    (int(task_template_id), now.isoformat(timespec="seconds")),
+                ).fetchone()
+            elif goal_type == "weekly_total":
+                week_start = (now.date() - timedelta(days=now.weekday()))
+                start_text = datetime.combine(week_start, datetime.min.time()).isoformat(timespec="seconds")
+                row = connection.execute(
+                    """SELECT COALESCE(SUM(result_value), 0) FROM activity_sessions
+                       WHERE task_template_id=? AND completed_at>=? AND completed_at<=?""",
+                    (int(task_template_id), start_text, now.isoformat(timespec="seconds")),
+                ).fetchone()
+            elif goal_type == "weekly_sessions":
+                week_start = now.date() - timedelta(days=now.weekday())
+                start_text = datetime.combine(week_start, datetime.min.time()).isoformat(timespec="seconds")
+                row = connection.execute(
+                    """SELECT COUNT(*) FROM activity_sessions
+                       WHERE task_template_id=? AND completed_at>=? AND completed_at<=?""",
+                    (int(task_template_id), start_text, now.isoformat(timespec="seconds")),
+                ).fetchone()
+            else:
+                raise ValueError("Unknown goal type.")
+        return float(row[0] if row else 0)
+
+    def get_recent_completed_activities(self, since: datetime) -> list[dict]:
+        """Return recent completed work, including completions with no logged result."""
+        since_text = since.isoformat(timespec="seconds")
+        with self._connect() as connection:
+            reminders = connection.execute(
+                """SELECT recovery_group, recovery_hours, completed_at
+                   FROM reminders
+                   WHERE status='completed' AND completed_at>=? AND recovery_group<>''""",
+                (since_text,),
+            ).fetchall()
+            manual = connection.execute(
+                """SELECT recovery_group, recovery_hours, completed_at
+                   FROM activity_sessions
+                   WHERE reminder_id IS NULL AND completed_at>=? AND recovery_group<>''""",
+                (since_text,),
+            ).fetchall()
+        return [dict(row) for row in [*reminders, *manual]]
 
     def get_daily_counts(self, plan_date: date) -> dict[str, int]:
         counts = {"total": 0, "completed": 0, "skipped": 0, "missed": 0, "pending": 0, "notified": 0}

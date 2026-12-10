@@ -13,12 +13,15 @@ A Windows system-tray app with a dark navy and blue interface. It asks for your 
 - Keeps today's schedule and completion history in a local SQLite database.
 - Includes a task manager to add, edit, enable, disable and delete activities, with duration, selection-weight and result-tracking settings.
 - Prompts for a task-specific result when completing tracked activities (for example, pull-up reps, plank seconds or walking minutes).
-- Includes a Progress & history view with sessions, totals, averages, personal bests, recent entries and a trend chart for each tracked activity.
+- Includes a Progress & history view with sessions, totals, averages, personal bests, editable entries, notes and a trend chart for each tracked activity.
+- Lets you manually add a completed activity, correct a result or date, and remove an accidental session.
+- Supports personal goals for best single result, weekly totals and sessions per week.
+- Uses configurable recovery groups and rest periods to avoid scheduling similar demanding activities too close together.
 - Continues running in the system tray when its windows are closed.
 - Uses a Windows single-instance mutex so launching it twice does not create duplicate tray icons.
 - Uses a dark navy interface with blue primary actions and high-contrast white text.
 
-The default tasks include pull-ups, press-ups, squats, planks, mobility breaks, short walks, reading, learning, desk tidying and water breaks. Tracked tasks start with sensible result units: reps, seconds, minutes or glasses. You can change a task's result unit in **Manage tasks**, or leave it blank to complete it without a result prompt. Exercise suggestions are deliberately written as manageable sets rather than repeated maximum-effort tests.
+The default tasks include pull-ups, press-ups, squats, planks, mobility breaks, short walks, reading, learning, desk tidying and water breaks. Tracked tasks start with sensible result units: reps, seconds, minutes or glasses. You can change a task's result unit in **Manage tasks**, or leave it blank to complete it without a result prompt. Exercise tasks also have default recovery groups and rest periods (8 hours for upper/lower body, 4 hours for core). Adjust these in **Manage tasks**: tasks with the same recovery group are held back after recent completed work until the longest applicable rest period has passed. The scheduler also avoids putting two tasks from the same recovery group inside one another's recovery window. Exercise suggestions are deliberately written as manageable sets rather than repeated maximum-effort tests.
 
 ## Requirements
 
@@ -80,12 +83,14 @@ From this folder:
 py -3 -m unittest discover -s tests -v
 ```
 
-The tests cover time parsing, merging busy periods, avoiding busy windows, minimum spacing, task duration constraints, task-template management, result recording, performance summaries and migration from the previous database schema.
+The tests cover time parsing, merging busy periods, avoiding busy windows, minimum spacing, recovery-aware scheduling, task duration constraints, task-template management, manual and reminder-based session logging, editing and deleting results, personal goals, performance summaries and database migrations.
 
 ## Current limitations
 
 - Task templates can be managed through the system-tray menu. Changes affect newly generated schedules; already-created reminders keep the task details and tracking unit they were created with.
-- Completing a tracked reminder opens a result prompt. You can save the number or complete without logging it. Only saved results appear in Progress & history.
+- Completing a tracked reminder opens a result prompt. You can save the number or complete without logging it. Only saved results appear in Progress & history. The Progress window also allows manual entries and edits to tracked sessions.
+- Personal goals are per task template: best single result, weekly total, or number of logged sessions per week. Weekly periods start on Monday.
+- Recovery-aware scheduling uses completed reminders (including completions without a result) and manually logged sessions from the last seven days. It only compares tasks that share a configured recovery group.
 - The Windows toast is a quick notification. Complete / Snooze / Skip buttons are provided in the app's popup window and dashboard.
 - If Windows is asleep or the app is closed at a scheduled time, reminders over 25 minutes old are marked missed when the app next runs.
 - Google Calendar and phone/ntfy integration are not included in this first version.

@@ -3,12 +3,30 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import contextmanager
+from typing import Iterator
 from datetime import date, datetime
 from pathlib import Path
 
 from database import Database
 from scheduler import BusyPeriod, ScheduledTask
 from tasks import Task
+
+
+@contextmanager
+def closed_sqlite_connection(path: Path) -> Iterator[sqlite3.Connection]:
+    """Commit a test-fixture transaction and always close its SQLite handle.
+
+    sqlite3.Connection as a context manager commits or rolls back, but does not
+    close the connection. Explicit closure is required on Windows before the
+    temporary directory can remove the database file.
+    """
+    connection = sqlite3.connect(path)
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 class DatabaseTests(unittest.TestCase):
@@ -144,7 +162,7 @@ class DatabaseTests(unittest.TestCase):
 
     def test_legacy_database_is_upgraded_and_existing_data_is_preserved(self) -> None:
         legacy_path = Path(self.temp_dir.name) / "legacy.db"
-        with sqlite3.connect(legacy_path) as connection:
+        with closed_sqlite_connection(legacy_path) as connection:
             connection.executescript(
                 """
                 CREATE TABLE daily_plans (
@@ -218,6 +236,147 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(reminder["status"], "pending")
         self.assertEqual(reminder["scheduled_at"], "2026-12-10T12:15:00")
         self.assertEqual(reminder["snoozed_count"], 1)
+
+    def test_manual_sessions_can_be_added_edited_and_deleted(self) -> None:
+        task = next(task for task in self.database.get_all_tasks() if task["name"] == "Pull-ups")
+        completed_at = datetime(2026, 12, 10, 18, 30)
+        session_id = self.database.add_manual_session(
+            int(task["id"]), 9, completed_at, "After bouldering"
+        )
+        history = self.database.get_task_result_history("Pull-ups", "reps")
+        session = next(item for item in history if item["session_id"] == session_id)
+        self.assertEqual(session["source"], "manual")
+        self.assertEqual(session["notes"], "After bouldering")
+        self.assertEqual(session["result_value"], 9)
+
+        corrected_at = datetime(2026, 12, 10, 19, 0)
+        self.database.update_session(session_id, 11, "Corrected entry", corrected_at)
+        corrected = next(
+            item for item in self.database.get_task_result_history("Pull-ups", "reps")
+            if item["session_id"] == session_id
+        )
+        self.assertEqual(corrected["result_value"], 11)
+        self.assertEqual(corrected["notes"], "Corrected entry")
+        self.assertEqual(corrected["completed_at"], corrected_at.isoformat(timespec="seconds"))
+
+        self.database.delete_session(session_id)
+        self.assertFalse(any(
+            item["session_id"] == session_id
+            for item in self.database.get_task_result_history("Pull-ups", "reps")
+        ))
+
+    def test_task_goals_track_best_weekly_total_and_weekly_sessions(self) -> None:
+        task = next(task for task in self.database.get_all_tasks() if task["name"] == "Pull-ups")
+        monday = datetime(2026, 12, 7, 12, 0)
+        self.database.add_manual_session(int(task["id"]), 8, monday)
+        self.database.add_manual_session(int(task["id"]), 12, datetime(2026, 12, 9, 12, 0))
+
+        self.database.set_task_goal(int(task["id"]), "best", 15)
+        self.assertEqual(self.database.get_task_goal_progress(int(task["id"]), "best", datetime(2026, 12, 10)), 12)
+        self.database.set_task_goal(int(task["id"]), "weekly_total", 30)
+        self.assertEqual(self.database.get_task_goal_progress(int(task["id"]), "weekly_total", datetime(2026, 12, 10)), 20)
+        self.database.set_task_goal(int(task["id"]), "weekly_sessions", 3)
+        self.assertEqual(self.database.get_task_goal_progress(int(task["id"]), "weekly_sessions", datetime(2026, 12, 10)), 2)
+        self.assertEqual(self.database.get_task_goals()[0]["goal_type"], "weekly_sessions")
+        self.database.delete_task_goal(int(task["id"]))
+        self.assertEqual(self.database.get_task_goals(), [])
+
+    def test_recent_completed_activities_include_manual_and_unlogged_reminders(self) -> None:
+        task = next(task for task in self.database.get_enabled_tasks() if task.name == "Pull-ups")
+        day = date(2026, 12, 10)
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 1, 60, [],
+            [ScheduledTask(datetime(2026, 12, 10, 12), task)],
+        )
+        reminder_id = int(self.database.get_reminders(day)[0]["id"])
+        self.database.update_reminder(reminder_id, "complete", now=datetime(2026, 12, 10, 12, 5))
+        self.database.add_manual_session(int(task.id), 7, datetime(2026, 12, 10, 13, 0))
+        recent = self.database.get_recent_completed_activities(datetime(2026, 12, 10, 11, 0))
+        self.assertEqual(len(recent), 2)
+        self.assertTrue(all(item["recovery_group"] == "upper body" for item in recent))
+
+    def test_recovery_settings_are_saved_for_tasks_and_reminders(self) -> None:
+        task_id = self.database.add_task(
+            "Dead hang", "Hang from a bar", "Strength", 2, 1.0, "seconds", "upper body", 12
+        )
+        task = next(item for item in self.database.get_all_tasks() if item["id"] == task_id)
+        self.assertEqual(task["recovery_group"], "upper body")
+        self.assertEqual(task["recovery_hours"], 12)
+        enabled_task = next(task for task in self.database.get_enabled_tasks() if task.id == task_id)
+        day = date(2026, 12, 10)
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 1, 60, [],
+            [ScheduledTask(datetime(2026, 12, 10, 12), enabled_task)],
+        )
+        reminder = self.database.get_reminders(day)[0]
+        self.assertEqual(reminder["recovery_group"], "upper body")
+        self.assertEqual(reminder["recovery_hours"], 12)
+
+    def test_previous_version_results_are_migrated_into_activity_sessions(self) -> None:
+        legacy_path = Path(self.temp_dir.name) / "performance_legacy.db"
+        with closed_sqlite_connection(legacy_path) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE daily_plans (
+                    plan_date TEXT PRIMARY KEY, day_start INTEGER NOT NULL,
+                    day_end INTEGER NOT NULL, task_count INTEGER NOT NULL,
+                    min_gap_minutes INTEGER NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE busy_periods (
+                    id INTEGER PRIMARY KEY, plan_date TEXT NOT NULL,
+                    start_minute INTEGER NOT NULL, end_minute INTEGER NOT NULL,
+                    label TEXT NOT NULL DEFAULT 'Busy'
+                );
+                CREATE TABLE task_templates (
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
+                    category TEXT NOT NULL, duration_minutes INTEGER NOT NULL,
+                    weight REAL NOT NULL DEFAULT 1.0, tracking_unit TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE reminders (
+                    id INTEGER PRIMARY KEY, plan_date TEXT NOT NULL, scheduled_at TEXT NOT NULL,
+                    template_id INTEGER, name TEXT NOT NULL, description TEXT NOT NULL,
+                    category TEXT NOT NULL, duration_minutes INTEGER NOT NULL,
+                    tracking_unit TEXT NOT NULL DEFAULT '', result_value REAL,
+                    status TEXT NOT NULL DEFAULT 'pending', snoozed_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, completed_at TEXT, last_notified_at TEXT
+                );
+                INSERT INTO daily_plans VALUES
+                    ('2026-12-10', 480, 1320, 1, 60, '2026-12-10T08:00:00');
+                INSERT INTO task_templates VALUES
+                    (1, 'Pull-ups', 'A set of pull-ups', 'upper body', 2, 1.0, 'reps', 1);
+                INSERT INTO reminders VALUES
+                    (1, '2026-12-10', '2026-12-10T12:00:00', 1, 'Pull-ups',
+                     'A set of pull-ups', 'upper body', 2, 'reps', 10, 'completed', 0,
+                     '2026-12-10T08:00:00', '2026-12-10T12:05:00', NULL);
+                """
+            )
+
+        upgraded = Database(legacy_path)
+        history = upgraded.get_task_result_history("Pull-ups", "reps")
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["result_value"], 10)
+        self.assertEqual(history[0]["source"], "reminder")
+        self.assertEqual(history[0]["recovery_group"], "upper body")
+        self.assertEqual(history[0]["recovery_hours"], 8)
+        Database(legacy_path)  # Launching again must not import the same reminder twice.
+        self.assertEqual(len(upgraded.get_task_result_history("Pull-ups", "reps")), 1)
+
+    def test_task_rename_keeps_previous_session_history_together(self) -> None:
+        task = next(item for item in self.database.get_all_tasks() if item["name"] == "Pull-ups")
+        session_id = self.database.add_manual_session(int(task["id"]), 8, datetime(2026, 12, 10, 12, 0))
+        self.database.update_task(
+            int(task["id"]), "Strict pull-ups", task["description"], task["category"],
+            task["duration_minutes"], task["weight"], task["tracking_unit"],
+            task["recovery_group"], task["recovery_hours"],
+        )
+        summaries = self.database.get_tracked_task_summaries()
+        summary = next(item for item in summaries if item["task_template_id"] == task["id"])
+        self.assertEqual(summary["name"], "Strict pull-ups")
+        history = self.database.get_task_result_history(
+            summary["name"], summary["tracking_unit"], summary["task_template_id"]
+        )
+        self.assertEqual([item["session_id"] for item in history], [session_id])
 
 
 if __name__ == "__main__":

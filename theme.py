@@ -126,6 +126,15 @@ def configure_theme(root: tk.Tk) -> None:
         bordercolor=bg, arrowcolor=muted,
     )
     style.configure("TSeparator", background=border)
+    style.configure(
+        "Blue.Horizontal.TProgressbar",
+        troughcolor=panel_alt,
+        background=blue,
+        bordercolor=panel_alt,
+        lightcolor=blue,
+        darkcolor=blue,
+        thickness=10,
+    )
 
     # Classic Tk widgets (Listbox, Spinbox and Text) do not use ttk styles.
     root.option_add("*Listbox.background", panel)

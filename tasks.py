@@ -13,13 +13,15 @@ class Task:
     duration_minutes: int = 5
     weight: float = 1.0
     tracking_unit: str = ""
+    recovery_group: str = ""
+    recovery_hours: float = 0.0
 
 
 DEFAULT_TASKS: tuple[Task, ...] = (
-    Task(None, "Pull-ups", "Do a comfortable set of pull-ups. Stop with 1–2 good reps left rather than repeatedly training to failure.", "upper body", 2, 1.0, "reps"),
-    Task(None, "Press-ups", "Do a controlled set of press-ups, leaving a little energy in reserve.", "upper body", 2, 1.0, "reps"),
-    Task(None, "Bodyweight squats", "Do a comfortable set of bodyweight squats with controlled form.", "lower body", 2, 1.0, "reps"),
-    Task(None, "Plank", "Hold a plank with good form. Stop before your form starts to break down.", "core", 2, 0.8, "seconds"),
+    Task(None, "Pull-ups", "Do a comfortable set of pull-ups. Stop with 1–2 good reps left rather than repeatedly training to failure.", "upper body", 2, 1.0, "reps", "upper body", 8.0),
+    Task(None, "Press-ups", "Do a controlled set of press-ups, leaving a little energy in reserve.", "upper body", 2, 1.0, "reps", "upper body", 8.0),
+    Task(None, "Bodyweight squats", "Do a comfortable set of bodyweight squats with controlled form.", "lower body", 2, 1.0, "reps", "lower body", 8.0),
+    Task(None, "Plank", "Hold a plank with good form. Stop before your form starts to break down.", "core", 2, 0.8, "seconds", "core", 4.0),
     Task(None, "Mobility break", "Spend five minutes moving your shoulders, hips and back gently.", "movement", 5, 1.0, "minutes"),
     Task(None, "Short walk", "Get up and walk for ten minutes, preferably away from your desk.", "movement", 10, 1.0, "minutes"),
     Task(None, "Read", "Read a book or a useful article for ten minutes.", "learning", 10, 0.8, "minutes"),

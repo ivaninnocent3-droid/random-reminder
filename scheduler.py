@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Iterable, Sequence
 
 from tasks import Task
@@ -93,12 +93,58 @@ def choose_tasks(
     while remaining and len(chosen) < count:
         previous_category = chosen[-1].category if chosen else None
         varied = [task for task in remaining if task.category != previous_category]
-        pool = varied or remaining
+        if not varied:
+            varied = remaining
+        # Prefer not to select two exercises that train the same recovery group
+        # when another activity is available. The placement phase still permits
+        # same-group tasks when their configured recovery gap genuinely fits.
+        recovery_varied = [
+            task for task in varied
+            if not task.recovery_group or task.recovery_hours <= 0
+            or all(
+                chosen_task.recovery_group.casefold() != task.recovery_group.casefold()
+                or max(chosen_task.recovery_hours, task.recovery_hours) <= 0
+                for chosen_task in chosen
+            )
+        ]
+        pool = recovery_varied or varied
         weights = [max(0.01, float(task.weight)) for task in pool]
         selected = rng.choices(pool, weights=weights, k=1)[0]
         chosen.append(selected)
         remaining.remove(selected)
     return chosen
+
+
+def _session_conflicts(task: Task, at: datetime, recent_sessions: Sequence[dict]) -> bool:
+    """Return True when recent completed work is still inside this task's recovery window."""
+    if not task.recovery_group or task.recovery_hours <= 0:
+        return False
+    group = task.recovery_group.strip().casefold()
+    for session in recent_sessions:
+        if str(session.get("recovery_group", "")).strip().casefold() != group:
+            continue
+        completed_raw = session.get("completed_at")
+        if not completed_raw:
+            continue
+        try:
+            completed_at = completed_raw if isinstance(completed_raw, datetime) else datetime.fromisoformat(str(completed_raw))
+        except (TypeError, ValueError):
+            continue
+        if completed_at > at:
+            continue
+        session_hours = float(session.get("recovery_hours") or 0.0)
+        recovery_hours = max(float(task.recovery_hours), session_hours)
+        if at - completed_at < timedelta(hours=recovery_hours):
+            return True
+    return False
+
+
+def _tasks_conflict(first: Task, first_minute: int, second: Task, second_minute: int) -> bool:
+    """Check recovery spacing between two proposed reminders on the same day."""
+    if not first.recovery_group or first.recovery_group.casefold() != second.recovery_group.casefold():
+        return False
+    recovery_minutes = int(max(first.recovery_hours, second.recovery_hours) * 60)
+    return recovery_minutes > 0 and abs(first_minute - second_minute) < recovery_minutes
 
 
 def generate_schedule(
@@ -113,6 +159,7 @@ def generate_schedule(
     rng: random.Random | None = None,
     granularity_minutes: int = 5,
     max_attempts: int = 300,
+    recent_sessions: Sequence[dict] = (),
 ) -> list[ScheduledTask]:
     """Generate a random schedule that avoids busy periods and minimum-gap conflicts.
 
@@ -137,7 +184,30 @@ def generate_schedule(
     if not free:
         return []
 
-    selected_tasks = choose_tasks(tasks, task_count, rng)
+    # Keep only activities that have at least one feasible candidate time after
+    # accounting for recently completed work and their recovery requirements.
+    available_tasks: list[Task] = []
+    for task in tasks:
+        duration = max(1, task.duration_minutes)
+        has_candidate = False
+        for free_start, free_end in free:
+            first = ((free_start + granularity_minutes - 1) // granularity_minutes) * granularity_minutes
+            latest_start = free_end - duration
+            if first > latest_start:
+                continue
+            for minute in range(first, latest_start + 1, granularity_minutes):
+                at = datetime.combine(plan_date, datetime.min.time()).replace(
+                    hour=minute // 60, minute=minute % 60
+                )
+                if not _session_conflicts(task, at, recent_sessions):
+                    has_candidate = True
+                    break
+            if has_candidate:
+                break
+        if has_candidate:
+            available_tasks.append(task)
+
+    selected_tasks = choose_tasks(available_tasks, task_count, rng)
     if not selected_tasks:
         return []
 
@@ -156,7 +226,16 @@ def generate_schedule(
                 first = ((free_start + granularity_minutes - 1) // granularity_minutes) * granularity_minutes
                 latest_start = free_end - duration
                 if first <= latest_start:
-                    candidates.extend(range(first, latest_start + 1, granularity_minutes))
+                    candidates.extend(
+                        minute for minute in range(first, latest_start + 1, granularity_minutes)
+                        if not _session_conflicts(
+                            task,
+                            datetime.combine(plan_date, datetime.min.time()).replace(
+                                hour=minute // 60, minute=minute % 60
+                            ),
+                            recent_sessions,
+                        )
+                    )
             if not candidates:
                 possible = False
                 break
@@ -177,7 +256,11 @@ def generate_schedule(
                 available = [
                     minute
                     for minute in candidates_by_index[task_index]
-                    if all(abs(minute - other) >= required_gap for other in assigned.values())
+                    if all(
+                        abs(minute - other) >= required_gap
+                        and not _tasks_conflict(subset[task_index], minute, subset[other_index], other)
+                        for other_index, other in assigned.items()
+                    )
                 ]
                 if not available:
                     success = False
