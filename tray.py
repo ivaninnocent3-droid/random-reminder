@@ -11,11 +11,13 @@ class TrayIcon:
         on_open: Callable[[], None],
         on_plan: Callable[[], None],
         on_tasks: Callable[[], None],
+        on_progress: Callable[[], None],
         on_exit: Callable[[], None],
     ) -> None:
         self.on_open = on_open
         self.on_plan = on_plan
         self.on_tasks = on_tasks
+        self.on_progress = on_progress
         self.on_exit = on_exit
         self.icon = None
         self.thread: threading.Thread | None = None
@@ -40,6 +42,7 @@ class TrayIcon:
             pystray.MenuItem("Open dashboard", lambda _icon, _item: self.on_open(), default=True),
             pystray.MenuItem("Plan today's availability", lambda _icon, _item: self.on_plan()),
             pystray.MenuItem("Manage tasks", lambda _icon, _item: self.on_tasks()),
+            pystray.MenuItem("Progress & history", lambda _icon, _item: self.on_progress()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Exit", lambda _icon, _item: self.on_exit()),
         )

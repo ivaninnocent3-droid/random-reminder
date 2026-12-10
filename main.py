@@ -12,7 +12,14 @@ from tkinter import messagebox
 
 from config import APP_NAME, DUE_GRACE_MINUTES, SCHEDULER_POLL_SECONDS
 from database import Database
-from interface import AvailabilityWindow, DashboardWindow, ReminderWindow, TaskManagerWindow
+from interface import (
+    AvailabilityWindow,
+    CompletionEntryWindow,
+    DashboardWindow,
+    ProgressWindow,
+    ReminderWindow,
+    TaskManagerWindow,
+)
 from notifications import show_windows_toast
 from scheduler import BusyPeriod, generate_schedule
 from tray import TrayIcon
@@ -31,12 +38,15 @@ class ReminderApp:
         self.setup_window: AvailabilityWindow | None = None
         self.dashboard_window: DashboardWindow | None = None
         self.task_manager_window: TaskManagerWindow | None = None
+        self.progress_window: ProgressWindow | None = None
         self.popup_windows: dict[int, ReminderWindow] = {}
+        self.completion_windows: dict[int, CompletionEntryWindow] = {}
 
         self.tray = TrayIcon(
             on_open=lambda: self.events.put(("open_dashboard", None)),
             on_plan=lambda: self.events.put(("plan_day", None)),
             on_tasks=lambda: self.events.put(("manage_tasks", None)),
+            on_progress=lambda: self.events.put(("progress", None)),
             on_exit=lambda: self.events.put(("exit", None)),
         )
         self.tray.start()
@@ -131,6 +141,7 @@ class ReminderApp:
             self.database,
             on_action=self._apply_action,
             on_plan=self._show_setup,
+            on_progress=self._show_progress,
         )
 
     def _show_reminder(self, reminder: dict) -> None:
@@ -154,17 +165,67 @@ class ReminderApp:
     def _remove_popup(self, reminder_id: int) -> None:
         self.popup_windows.pop(reminder_id, None)
 
+    def _show_progress(self) -> None:
+        try:
+            if self.progress_window is not None and self.progress_window.window.winfo_exists():
+                self.progress_window.window.deiconify()
+                self.progress_window.window.lift()
+                self.progress_window.refresh()
+                return
+        except tk.TclError:
+            pass
+        self.progress_window = ProgressWindow(self.root, self.database)
+
+    def _refresh_open_windows(self) -> None:
+        for window in (self.dashboard_window, self.progress_window):
+            if window is not None:
+                try:
+                    if window.window.winfo_exists():
+                        window.refresh()
+                except tk.TclError:
+                    if window is self.dashboard_window:
+                        self.dashboard_window = None
+                    elif window is self.progress_window:
+                        self.progress_window = None
+
+    def _record_completion(self, reminder_id: int, result_value: float | None) -> None:
+        self.database.update_reminder(reminder_id, "complete", result_value=result_value)
+        self.completion_windows.pop(reminder_id, None)
+        popup = self.popup_windows.get(reminder_id)
+        if popup is not None:
+            popup.close()
+        self._refresh_open_windows()
+
     def _apply_action(self, reminder_id: int, action: str) -> None:
+        if action == "complete":
+            reminder = self.database.get_reminder(reminder_id)
+            if reminder is None or reminder.get("status") not in {"pending", "notified"}:
+                return
+            tracking_unit = reminder.get("tracking_unit", "")
+            if tracking_unit:
+                existing = self.completion_windows.get(reminder_id)
+                if existing is not None:
+                    try:
+                        if existing.window.winfo_exists():
+                            existing.window.lift()
+                            existing.window.focus_force()
+                            return
+                    except tk.TclError:
+                        pass
+                self.completion_windows[reminder_id] = CompletionEntryWindow(
+                    self.root,
+                    reminder,
+                    on_save=lambda value: self._record_completion(reminder_id, value),
+                )
+                return
+            self._record_completion(reminder_id, None)
+            return
+
         self.database.update_reminder(reminder_id, action)
         popup = self.popup_windows.get(reminder_id)
         if popup is not None:
             popup.close()
-        if self.dashboard_window is not None:
-            try:
-                if self.dashboard_window.window.winfo_exists():
-                    self.dashboard_window.refresh()
-            except tk.TclError:
-                self.dashboard_window = None
+        self._refresh_open_windows()
 
     def _scheduler_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -190,6 +251,8 @@ class ReminderApp:
                     self._show_setup()
                 elif event == "manage_tasks":
                     self._show_task_manager()
+                elif event == "progress":
+                    self._show_progress()
                 elif event == "reminder" and isinstance(payload, dict):
                     self._show_reminder(payload)
                 elif event == "exit":
@@ -207,6 +270,12 @@ class ReminderApp:
     def shutdown(self) -> None:
         self.stop_event.set()
         self.tray.stop()
+        for completion in list(self.completion_windows.values()):
+            try:
+                completion.window.destroy()
+            except tk.TclError:
+                pass
+        self.completion_windows.clear()
         try:
             self.root.destroy()
         except tk.TclError:

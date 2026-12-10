@@ -1,6 +1,7 @@
 """SQLite persistence for daily plans, task templates and reminders."""
 from __future__ import annotations
 
+import math
 import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
@@ -65,6 +66,7 @@ class Database:
                     category TEXT NOT NULL,
                     duration_minutes INTEGER NOT NULL,
                     weight REAL NOT NULL DEFAULT 1.0,
+                    tracking_unit TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1
                 );
 
@@ -77,6 +79,8 @@ class Database:
                     description TEXT NOT NULL,
                     category TEXT NOT NULL,
                     duration_minutes INTEGER NOT NULL,
+                    tracking_unit TEXT NOT NULL DEFAULT '',
+                    result_value REAL,
                     status TEXT NOT NULL DEFAULT 'pending',
                     snoozed_count INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
@@ -92,14 +96,62 @@ class Database:
                     ON reminders(plan_date, scheduled_at);
                 """
             )
+            # Add new tracking columns to databases created by earlier versions.
+            task_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(task_templates)").fetchall()
+            }
+            task_tracking_was_added = "tracking_unit" not in task_columns
+            if task_tracking_was_added:
+                connection.execute(
+                    "ALTER TABLE task_templates ADD COLUMN tracking_unit TEXT NOT NULL DEFAULT ''"
+                )
+                # Give the built-in activities sensible defaults on upgrade. Custom tasks
+                # remain untracked until the user chooses a metric in Task Manager.
+                connection.executemany(
+                    "UPDATE task_templates SET tracking_unit=? WHERE name=? AND tracking_unit=''",
+                    [
+                        ("reps", "Pull-ups"),
+                        ("reps", "Press-ups"),
+                        ("reps", "Bodyweight squats"),
+                        ("seconds", "Plank"),
+                        ("minutes", "Mobility break"),
+                        ("minutes", "Short walk"),
+                        ("minutes", "Read"),
+                        ("minutes", "Learn something"),
+                        ("minutes", "Tidy one small area"),
+                        ("glasses", "Drink some water"),
+                    ],
+                )
+
+            reminder_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(reminders)").fetchall()
+            }
+            if "tracking_unit" not in reminder_columns:
+                connection.execute(
+                    "ALTER TABLE reminders ADD COLUMN tracking_unit TEXT NOT NULL DEFAULT ''"
+                )
+                # Preserve the correct result prompt for reminders already scheduled
+                # before upgrading the app.
+                connection.execute(
+                    """UPDATE reminders
+                       SET tracking_unit = COALESCE(
+                           (SELECT tracking_unit FROM task_templates
+                            WHERE task_templates.id = reminders.template_id), ''
+                       )
+                       WHERE tracking_unit = ''"""
+                )
+            if "result_value" not in reminder_columns:
+                connection.execute("ALTER TABLE reminders ADD COLUMN result_value REAL")
+
             existing = connection.execute("SELECT COUNT(*) FROM task_templates").fetchone()[0]
             if existing == 0:
                 connection.executemany(
                     """INSERT INTO task_templates
-                       (name, description, category, duration_minutes, weight, enabled)
-                       VALUES (?, ?, ?, ?, ?, 1)""",
+                       (name, description, category, duration_minutes, weight, tracking_unit, enabled)
+                       VALUES (?, ?, ?, ?, ?, ?, 1)""",
                     [
-                        (task.name, task.description, task.category, task.duration_minutes, task.weight)
+                        (task.name, task.description, task.category, task.duration_minutes,
+                         task.weight, task.tracking_unit)
                         for task in DEFAULT_TASKS
                     ],
                 )
@@ -127,7 +179,7 @@ class Database:
     def get_enabled_tasks(self) -> list[Task]:
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT id, name, description, category, duration_minutes, weight
+                """SELECT id, name, description, category, duration_minutes, weight, tracking_unit
                    FROM task_templates WHERE enabled = 1 ORDER BY id"""
             ).fetchall()
         return [
@@ -138,6 +190,7 @@ class Database:
                 category=row["category"],
                 duration_minutes=row["duration_minutes"],
                 weight=row["weight"],
+                tracking_unit=row["tracking_unit"],
             )
             for row in rows
         ]
@@ -146,18 +199,21 @@ class Database:
         """Return every task template, including disabled tasks."""
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT id, name, description, category, duration_minutes, weight, enabled
+                """SELECT id, name, description, category, duration_minutes, weight,
+                          tracking_unit, enabled
                    FROM task_templates ORDER BY category COLLATE NOCASE, name COLLATE NOCASE"""
             ).fetchall()
         return [dict(row) for row in rows]
 
     @staticmethod
     def _validate_task_fields(
-        name: str, description: str, category: str, duration_minutes: int, weight: float
-    ) -> tuple[str, str, str, int, float]:
+        name: str, description: str, category: str, duration_minutes: int,
+        weight: float, tracking_unit: str = ""
+    ) -> tuple[str, str, str, int, float, str]:
         name = name.strip()
         description = description.strip()
         category = category.strip()
+        tracking_unit = tracking_unit.strip().lower()
         if not name:
             raise ValueError("Enter a task name.")
         if len(name) > 80:
@@ -179,7 +235,11 @@ class Database:
             raise ValueError("Task duration must be between 1 and 180 minutes.")
         if not 0.1 <= selection_weight <= 5.0:
             raise ValueError("Selection weight must be between 0.1 and 5.0.")
-        return name, description, category, duration, selection_weight
+        if len(tracking_unit) > 24:
+            raise ValueError("Tracking units must be 24 characters or fewer.")
+        if any(not (character.isalnum() or character in " -_./") for character in tracking_unit):
+            raise ValueError("Tracking units can contain letters, numbers, spaces, hyphens, underscores, dots or slashes.")
+        return name, description, category, duration, selection_weight, tracking_unit
 
     def add_task(
         self,
@@ -188,14 +248,15 @@ class Database:
         category: str,
         duration_minutes: int,
         weight: float = 1.0,
+        tracking_unit: str = "",
     ) -> int:
         """Create an enabled task template and return its database ID."""
-        fields = self._validate_task_fields(name, description, category, duration_minutes, weight)
+        fields = self._validate_task_fields(name, description, category, duration_minutes, weight, tracking_unit)
         with self._connect() as connection:
             cursor = connection.execute(
                 """INSERT INTO task_templates
-                   (name, description, category, duration_minutes, weight, enabled)
-                   VALUES (?, ?, ?, ?, ?, 1)""",
+                   (name, description, category, duration_minutes, weight, tracking_unit, enabled)
+                   VALUES (?, ?, ?, ?, ?, ?, 1)""",
                 fields,
             )
             return int(cursor.lastrowid)
@@ -208,13 +269,16 @@ class Database:
         category: str,
         duration_minutes: int,
         weight: float,
+        tracking_unit: str = "",
     ) -> None:
         """Update a task template without altering reminders already generated."""
-        fields = self._validate_task_fields(name, description, category, duration_minutes, weight)
+        fields = self._validate_task_fields(
+            name, description, category, duration_minutes, weight, tracking_unit
+        )
         with self._connect() as connection:
             cursor = connection.execute(
                 """UPDATE task_templates
-                   SET name=?, description=?, category=?, duration_minutes=?, weight=?
+                   SET name=?, description=?, category=?, duration_minutes=?, weight=?, tracking_unit=?
                    WHERE id=?""",
                 (*fields, int(task_id)),
             )
@@ -292,8 +356,8 @@ class Database:
             connection.executemany(
                 """INSERT INTO reminders
                    (plan_date, scheduled_at, template_id, name, description, category,
-                    duration_minutes, status, snoozed_count, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)""",
+                    duration_minutes, tracking_unit, status, snoozed_count, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)""",
                 [
                     (
                         date_text,
@@ -303,6 +367,7 @@ class Database:
                         item.task.description,
                         item.task.category,
                         item.task.duration_minutes,
+                        item.task.tracking_unit,
                         now_text,
                     )
                     for item in scheduled_tasks
@@ -345,15 +410,29 @@ class Database:
                 )
         return [dict(row) for row in rows]
 
-    def update_reminder(self, reminder_id: int, action: str, now: datetime | None = None, snooze_minutes: int = 15) -> None:
+    def update_reminder(
+        self,
+        reminder_id: int,
+        action: str,
+        now: datetime | None = None,
+        snooze_minutes: int = 15,
+        result_value: float | None = None,
+    ) -> None:
         now = now or datetime.now()
+        if action == "complete" and result_value is not None:
+            try:
+                result_value = float(result_value)
+            except (TypeError, ValueError):
+                raise ValueError("A recorded result must be a non-negative number.") from None
+            if not math.isfinite(result_value) or result_value < 0:
+                raise ValueError("A recorded result must be a non-negative number.")
         now_text = now.isoformat(timespec="seconds")
         with self._connect() as connection:
             if action == "complete":
                 connection.execute(
-                    """UPDATE reminders SET status='completed', completed_at=?
+                    """UPDATE reminders SET status='completed', completed_at=?, result_value=?
                        WHERE id=? AND status IN ('pending', 'notified')""",
-                    (now_text, reminder_id),
+                    (now_text, result_value, reminder_id),
                 )
             elif action == "skip":
                 connection.execute(
@@ -370,6 +449,44 @@ class Database:
                 )
             else:
                 raise ValueError(f"Unknown reminder action: {action}")
+
+    def get_reminder(self, reminder_id: int) -> dict | None:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM reminders WHERE id=?", (int(reminder_id),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_tracked_task_summaries(self) -> list[dict]:
+        """Return performance summaries for tracked tasks with recorded results."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT name, category, tracking_unit,
+                          COUNT(*) AS sessions,
+                          SUM(result_value) AS total_value,
+                          AVG(result_value) AS average_value,
+                          MAX(result_value) AS best_value,
+                          MAX(completed_at) AS last_completed_at
+                   FROM reminders
+                   WHERE status='completed' AND result_value IS NOT NULL AND tracking_unit <> ''
+                   GROUP BY name, category, tracking_unit
+                   ORDER BY name COLLATE NOCASE"""
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_task_result_history(self, name: str, tracking_unit: str) -> list[dict]:
+        """Return recorded results for one task, newest first."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT plan_date, scheduled_at, completed_at, result_value,
+                          tracking_unit, category
+                   FROM reminders
+                   WHERE name=? AND tracking_unit=? AND status='completed'
+                     AND result_value IS NOT NULL
+                   ORDER BY completed_at DESC, id DESC LIMIT 100""",
+                (name, tracking_unit),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def get_daily_counts(self, plan_date: date) -> dict[str, int]:
         counts = {"total": 0, "completed": 0, "skipped": 0, "missed": 0, "pending": 0, "notified": 0}

@@ -11,12 +11,14 @@ A Windows system-tray app with a dark navy and blue interface. It asks for your 
 - Shows a Windows toast and an in-app popup when a task is due.
 - Lets you complete, snooze for 15 minutes, or skip a reminder.
 - Keeps today's schedule and completion history in a local SQLite database.
-- Includes a task manager to add, edit, enable, disable and delete activities, with duration and selection-weight settings.
+- Includes a task manager to add, edit, enable, disable and delete activities, with duration, selection-weight and result-tracking settings.
+- Prompts for a task-specific result when completing tracked activities (for example, pull-up reps, plank seconds or walking minutes).
+- Includes a Progress & history view with sessions, totals, averages, personal bests, recent entries and a trend chart for each tracked activity.
 - Continues running in the system tray when its windows are closed.
 - Uses a Windows single-instance mutex so launching it twice does not create duplicate tray icons.
 - Uses a dark navy interface with blue primary actions and high-contrast white text.
 
-The default tasks include pull-ups, press-ups, squats, planks, mobility breaks, short walks, reading, learning, desk tidying and water breaks. Exercise suggestions are deliberately written as manageable sets rather than repeated maximum-effort tests.
+The default tasks include pull-ups, press-ups, squats, planks, mobility breaks, short walks, reading, learning, desk tidying and water breaks. Tracked tasks start with sensible result units: reps, seconds, minutes or glasses. You can change a task's result unit in **Manage tasks**, or leave it blank to complete it without a result prompt. Exercise suggestions are deliberately written as manageable sets rather than repeated maximum-effort tests.
 
 ## Requirements
 
@@ -78,11 +80,12 @@ From this folder:
 py -3 -m unittest discover -s tests -v
 ```
 
-The tests cover time parsing, merging busy periods, avoiding busy windows, minimum spacing, task duration constraints, and task-template management and validation.
+The tests cover time parsing, merging busy periods, avoiding busy windows, minimum spacing, task duration constraints, task-template management, result recording, performance summaries and migration from the previous database schema.
 
 ## Current limitations
 
-- Task templates can be managed through the system-tray menu. Changes affect newly generated schedules; already-created reminders are retained until you regenerate that day's plan.
+- Task templates can be managed through the system-tray menu. Changes affect newly generated schedules; already-created reminders keep the task details and tracking unit they were created with.
+- Completing a tracked reminder opens a result prompt. You can save the number or complete without logging it. Only saved results appear in Progress & history.
 - The Windows toast is a quick notification. Complete / Snooze / Skip buttons are provided in the app's popup window and dashboard.
 - If Windows is asleep or the app is closed at a scheduled time, reminders over 25 minutes old are marked missed when the app next runs.
 - Google Calendar and phone/ntfy integration are not included in this first version.

@@ -9,7 +9,7 @@ from typing import Callable, Sequence
 from config import DEFAULT_DAY_END, DEFAULT_DAY_START, DEFAULT_MIN_GAP_MINUTES, DEFAULT_TASK_COUNT, SNOOZE_MINUTES
 from database import Database
 from scheduler import BusyPeriod, format_time, parse_time
-from theme import apply_window_theme
+from theme import COLORS, apply_window_theme
 
 
 class AvailabilityWindow:
@@ -193,10 +193,12 @@ class DashboardWindow:
         database: Database,
         on_action: Callable[[int, str], None],
         on_plan: Callable[[], None],
+        on_progress: Callable[[], None],
     ) -> None:
         self.database = database
         self.on_action = on_action
         self.on_plan = on_plan
+        self.on_progress = on_progress
         self.window = tk.Toplevel(root)
         self.window.title("Random Reminder")
         self.window.geometry("760x480")
@@ -213,6 +215,7 @@ class DashboardWindow:
         self.summary = ttk.Label(title_area, text="")
         self.summary.pack(anchor="w", pady=(3, 0))
         ttk.Button(top, text="Update availability", style="Accent.TButton", command=self.on_plan).pack(side="right", padx=(8, 0))
+        ttk.Button(top, text="Progress & history", command=self.on_progress).pack(side="right", padx=(8, 0))
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right")
 
         table_frame = ttk.Frame(outer)
@@ -310,16 +313,17 @@ class TaskManagerWindow:
 
         table_frame = ttk.Frame(outer)
         table_frame.pack(fill="both", expand=True)
-        columns = ("name", "category", "duration", "weight", "enabled")
+        columns = ("name", "category", "duration", "metric", "weight", "enabled")
         self.table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
         headings = {
             "name": "Task",
             "category": "Category",
             "duration": "Duration",
+            "metric": "Record on completion",
             "weight": "Selection weight",
             "enabled": "Status",
         }
-        widths = {"name": 260, "category": 150, "duration": 100, "weight": 130, "enabled": 100}
+        widths = {"name": 220, "category": 125, "duration": 90, "metric": 135, "weight": 120, "enabled": 90}
         for column in columns:
             self.table.heading(column, text=headings[column])
             self.table.column(column, width=widths[column], anchor="w" if column in {"name", "category"} else "center")
@@ -368,6 +372,7 @@ class TaskManagerWindow:
                     task["name"],
                     task["category"].title(),
                     f"{task['duration_minutes']} min",
+                    task.get("tracking_unit") or "—",
                     f"{task['weight']:.1f}",
                     "Enabled" if task["enabled"] else "Disabled",
                 ),
@@ -403,8 +408,8 @@ class TaskManagerWindow:
     def _open_editor(self, task: dict | None) -> None:
         dialog = tk.Toplevel(self.window)
         dialog.title("Add task" if task is None else "Edit task")
-        dialog.geometry("500x450")
-        dialog.minsize(460, 420)
+        dialog.geometry("500x510")
+        dialog.minsize(460, 480)
         dialog.transient(self.window)
         dialog.grab_set()
 
@@ -412,6 +417,7 @@ class TaskManagerWindow:
         category_var = tk.StringVar(value=task["category"] if task else "Exercise")
         duration_var = tk.StringVar(value=str(task["duration_minutes"] if task else 5))
         weight_var = tk.StringVar(value=f"{task['weight']:.1f}" if task else "1.0")
+        tracking_unit_var = tk.StringVar(value=task.get("tracking_unit", "") if task else "")
 
         outer = ttk.Frame(dialog, padding=16)
         outer.pack(fill="both", expand=True)
@@ -449,6 +455,16 @@ class TaskManagerWindow:
             width=8,
         ).pack(anchor="w", pady=(3, 0))
 
+        ttk.Label(outer, text="Result to record when completed (optional)").pack(anchor="w", pady=(14, 0))
+        tracking_entry = ttk.Entry(outer, textvariable=tracking_unit_var)
+        tracking_entry.pack(fill="x", pady=(3, 0))
+        ttk.Label(
+            outer,
+            text="Examples: reps, seconds, minutes, pages or glasses. Leave blank for no result prompt.",
+            style="Muted.TLabel",
+            wraplength=450,
+        ).pack(anchor="w", pady=(3, 0))
+
         ttk.Label(
             outer,
             text="A weight of 2.0 makes a task about twice as likely to be chosen as a task weighted 1.0.",
@@ -470,6 +486,7 @@ class TaskManagerWindow:
                     category_var.get(),
                     duration,
                     weight,
+                    tracking_unit_var.get(),
                 )
                 if task is None:
                     self.database.add_task(*values)
@@ -568,3 +585,288 @@ class ReminderWindow:
         except tk.TclError:
             pass
         self.on_close(int(self.reminder["id"]))
+
+class CompletionEntryWindow:
+    """Ask for a numeric result before marking a tracked task complete."""
+
+    def __init__(
+        self,
+        root: tk.Tk,
+        reminder: dict,
+        on_save: Callable[[float | None], None],
+    ) -> None:
+        self.reminder = reminder
+        self.on_save = on_save
+        self.window = tk.Toplevel(root)
+        self.window.title(f"Log {reminder['name']} — Random Reminder")
+        self.window.geometry("430x285")
+        self.window.resizable(False, False)
+        self.window.transient(root)
+        self.window.grab_set()
+        self.window.protocol("WM_DELETE_WINDOW", self.window.destroy)
+
+        unit = reminder.get("tracking_unit") or "result"
+        prompts = {
+            "reps": "How many reps did you do?",
+            "seconds": "How many seconds did you hold it for?",
+            "minutes": "How many minutes did you spend?",
+            "pages": "How many pages did you read?",
+            "glasses": "How many glasses did you drink?",
+        }
+        prompt = prompts.get(unit, f"Enter the number of {unit} you completed.")
+        self.value = tk.StringVar()
+
+        outer = ttk.Frame(self.window, padding=22)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="Nice work!", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(outer, text=reminder["name"], font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(10, 3))
+        ttk.Label(
+            outer,
+            text=prompt,
+            style="Subtitle.TLabel",
+        ).pack(anchor="w", pady=(0, 12))
+
+        entry_row = ttk.Frame(outer)
+        entry_row.pack(fill="x")
+        entry = ttk.Entry(entry_row, textvariable=self.value, font=("Segoe UI", 15, "bold"))
+        entry.pack(side="left", fill="x", expand=True)
+        ttk.Label(entry_row, text=unit, style="Muted.TLabel").pack(side="left", padx=(10, 0))
+        entry.bind("<Return>", lambda _event: self._save())
+
+        ttk.Label(
+            outer,
+            text="Enter a number. You can also complete the task without recording a result.",
+            style="Muted.TLabel",
+            wraplength=380,
+        ).pack(anchor="w", pady=(9, 12))
+
+        buttons = ttk.Frame(outer)
+        buttons.pack(fill="x", side="bottom")
+        ttk.Button(
+            buttons, text="Complete without logging", command=lambda: self._finish(None)
+        ).pack(side="left")
+        ttk.Button(
+            buttons, text="Save & complete", style="Accent.TButton", command=self._save
+        ).pack(side="right")
+
+        apply_window_theme(self.window)
+        entry.focus_set()
+        self.window.lift()
+
+    def _save(self) -> None:
+        raw = self.value.get().strip().replace(",", ".")
+        try:
+            value = float(raw)
+            if value < 0 or value != value or value in (float("inf"), float("-inf")):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Enter a valid result", "Please enter a non-negative number, such as 8 or 12.5.", parent=self.window)
+            return
+        self._finish(value)
+
+    def _finish(self, value: float | None) -> None:
+        try:
+            self.on_save(value)
+        except Exception as exc:
+            messagebox.showerror("Couldn't save your result", str(exc), parent=self.window)
+            return
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
+
+
+class ProgressWindow:
+    """Show recorded results, per-task summaries and recent history."""
+
+    def __init__(self, root: tk.Tk, database: Database) -> None:
+        self.database = database
+        self.summaries: dict[str, dict] = {}
+        self.window = tk.Toplevel(root)
+        self.window.title("Progress & history — Random Reminder")
+        self.window.geometry("1040x720")
+        self.window.minsize(850, 600)
+        self.window.protocol("WM_DELETE_WINDOW", self.window.withdraw)
+
+        outer = ttk.Frame(self.window, padding=18)
+        outer.pack(fill="both", expand=True)
+        header = ttk.Frame(outer)
+        header.pack(fill="x")
+        heading = ttk.Frame(header)
+        heading.pack(side="left", fill="x", expand=True)
+        ttk.Label(heading, text="Your progress", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(
+            heading,
+            text="See how your results build up across completed tasks.",
+            style="Subtitle.TLabel",
+        ).pack(anchor="w", pady=(3, 0))
+        ttk.Button(header, text="Refresh", command=self.refresh).pack(side="right")
+
+        ttk.Label(outer, text="Tracked activities", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(18, 7))
+        summary_frame = ttk.Frame(outer)
+        summary_frame.pack(fill="x")
+        summary_columns = ("task", "metric", "sessions", "total", "average", "best", "last")
+        self.summary_table = ttk.Treeview(
+            summary_frame, columns=summary_columns, show="headings", height=7, selectmode="browse"
+        )
+        headings = {
+            "task": "Activity", "metric": "Metric", "sessions": "Sessions",
+            "total": "Total", "average": "Average", "best": "Best", "last": "Last recorded",
+        }
+        widths = {"task": 190, "metric": 90, "sessions": 75, "total": 100, "average": 100, "best": 90, "last": 150}
+        for column in summary_columns:
+            self.summary_table.heading(column, text=headings[column])
+            self.summary_table.column(column, width=widths[column], anchor="w" if column == "task" else "center")
+        self.summary_table.pack(fill="x")
+        self.summary_table.bind("<<TreeviewSelect>>", lambda _event: self._show_selected())
+
+        lower = ttk.Frame(outer)
+        lower.pack(fill="both", expand=True, pady=(16, 0))
+        history_panel = ttk.Frame(lower)
+        history_panel.pack(side="left", fill="both", expand=True)
+        ttk.Label(history_panel, text="Recent sessions", font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 7))
+        history_columns = ("date", "time", "result")
+        self.history_table = ttk.Treeview(history_panel, columns=history_columns, show="headings", height=9)
+        for column, heading_text, width in (
+            ("date", "Date", 120), ("time", "Time", 90), ("result", "Result", 130)
+        ):
+            self.history_table.heading(column, text=heading_text)
+            self.history_table.column(column, width=width, anchor="center")
+        self.history_table.pack(fill="both", expand=True)
+
+        chart_panel = ttk.Frame(lower)
+        chart_panel.pack(side="left", fill="both", expand=True, padx=(16, 0))
+        self.chart_title = ttk.Label(chart_panel, text="Progress over time", font=("Segoe UI", 12, "bold"))
+        self.chart_title.pack(anchor="w", pady=(0, 7))
+        self.chart = tk.Canvas(
+            chart_panel, height=250, background=COLORS["panel"], highlightthickness=0, relief="flat"
+        )
+        self.chart.pack(fill="both", expand=True)
+        self.chart.bind("<Configure>", lambda _event: self._draw_chart())
+
+        self.empty_label = ttk.Label(
+            outer,
+            text="No results recorded yet. Complete a tracked task and enter your result to start building your history.",
+            style="Muted.TLabel",
+            wraplength=900,
+        )
+        self.empty_label.pack(anchor="w", pady=(12, 0))
+
+        apply_window_theme(self.window)
+        self.refresh()
+        self.window.lift()
+
+    @staticmethod
+    def _number(value: float | int | None) -> str:
+        if value is None:
+            return "—"
+        number = float(value)
+        return str(int(number)) if number.is_integer() else f"{number:.1f}"
+
+    def refresh(self) -> None:
+        summaries = self.database.get_tracked_task_summaries()
+        previous = self.summary_table.selection()
+        previous_key = previous[0] if previous else None
+        for item in self.summary_table.get_children():
+            self.summary_table.delete(item)
+        self.summaries.clear()
+        for index, summary in enumerate(summaries):
+            item_id = str(index)
+            self.summaries[item_id] = summary
+            completed = datetime.fromisoformat(summary["last_completed_at"])
+            self.summary_table.insert(
+                "", "end", iid=item_id,
+                values=(
+                    summary["name"], summary["tracking_unit"], summary["sessions"],
+                    self._number(summary["total_value"]), self._number(summary["average_value"]),
+                    self._number(summary["best_value"]), completed.strftime("%d %b %Y"),
+                ),
+            )
+        self.empty_label.configure(
+            text=(
+                "No results recorded yet. Complete a tracked task and enter your result to start building your history."
+                if not summaries else "Select an activity above to see individual sessions and its progress chart."
+            )
+        )
+        if previous_key and self.summary_table.exists(previous_key):
+            self.summary_table.selection_set(previous_key)
+            self._show_selected()
+        elif summaries:
+            first = self.summary_table.get_children()[0]
+            self.summary_table.selection_set(first)
+            self._show_selected()
+        else:
+            self._clear_history()
+
+    def _clear_history(self) -> None:
+        for item in self.history_table.get_children():
+            self.history_table.delete(item)
+        self.chart.delete("all")
+        self.chart_title.configure(text="Progress over time")
+
+    def _show_selected(self) -> None:
+        selection = self.summary_table.selection()
+        if not selection:
+            self._clear_history()
+            return
+        summary = self.summaries.get(selection[0])
+        if not summary:
+            self._clear_history()
+            return
+        history = self.database.get_task_result_history(summary["name"], summary["tracking_unit"])
+        for item in self.history_table.get_children():
+            self.history_table.delete(item)
+        for index, session in enumerate(history):
+            completed_text = session["completed_at"] or session["scheduled_at"]
+            completed = datetime.fromisoformat(completed_text)
+            self.history_table.insert(
+                "", "end", iid=str(index),
+                values=(completed.strftime("%d %b %Y"), completed.strftime("%H:%M"),
+                        f"{self._number(session['result_value'])} {session['tracking_unit']}"),
+            )
+        self.chart_title.configure(text=f"{summary['name']} — {summary['tracking_unit']}")
+        self._draw_chart(history)
+
+    def _draw_chart(self, history: list[dict] | None = None) -> None:
+        if history is None:
+            selection = self.summary_table.selection()
+            if not selection:
+                return
+            summary = self.summaries.get(selection[0])
+            if not summary:
+                return
+            history = self.database.get_task_result_history(summary["name"], summary["tracking_unit"])
+
+        self.chart.delete("all")
+        width = max(self.chart.winfo_width(), 300)
+        height = max(self.chart.winfo_height(), 220)
+        left, right, top, bottom = 48, width - 20, 18, height - 34
+        values = [float(item["result_value"]) for item in reversed(history)]
+        if not values:
+            self.chart.create_text(width / 2, height / 2, text="No results yet", fill=COLORS["muted"], font=("Segoe UI", 10))
+            return
+
+        maximum = max(values)
+        scale_max = maximum if maximum > 0 else 1.0
+        for step in range(4):
+            y = bottom - (bottom - top) * step / 3
+            label_value = scale_max * step / 3
+            self.chart.create_line(left, y, right, y, fill=COLORS["border"], dash=(2, 3))
+            self.chart.create_text(left - 8, y, text=self._number(label_value), anchor="e", fill=COLORS["muted"], font=("Segoe UI", 8))
+
+        points: list[float] = []
+        if len(values) == 1:
+            xs = [(left + right) / 2]
+        else:
+            xs = [left + (right - left) * index / (len(values) - 1) for index in range(len(values))]
+        for x, value in zip(xs, values):
+            y = bottom - (bottom - top) * value / scale_max
+            points.extend((x, y))
+        if len(values) > 1:
+            self.chart.create_line(*points, fill=COLORS["blue"], width=3, smooth=True)
+        for index, value in enumerate(values):
+            x, y = points[index * 2], points[index * 2 + 1]
+            self.chart.create_oval(x - 4, y - 4, x + 4, y + 4, fill=COLORS["blue"], outline=COLORS["white"], width=1)
+        self.chart.create_text(left, height - 12, text="Older", anchor="w", fill=COLORS["muted"], font=("Segoe UI", 8))
+        self.chart.create_text(right, height - 12, text="Newer", anchor="e", fill=COLORS["muted"], font=("Segoe UI", 8))
+

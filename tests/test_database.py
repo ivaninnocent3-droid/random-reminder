@@ -99,6 +99,106 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(due[0]["status"], "pending")  # The returned row is the pre-update snapshot.
         self.assertEqual(self.database.get_reminders(today)[0]["status"], "notified")
 
+
+    def test_tracked_task_results_are_saved_and_summarised(self) -> None:
+        task = next(task for task in self.database.get_enabled_tasks() if task.name == "Pull-ups")
+        for day, value in ((date(2026, 12, 10), 8), (date(2026, 12, 11), 11)):
+            self.database.save_day_plan(
+                day,
+                8 * 60,
+                22 * 60,
+                1,
+                60,
+                [],
+                [ScheduledTask(datetime.combine(day, datetime.min.time()).replace(hour=12), task)],
+            )
+            reminder = self.database.get_reminders(day)[0]
+            self.assertEqual(reminder["tracking_unit"], "reps")
+            self.database.update_reminder(
+                int(reminder["id"]),
+                "complete",
+                now=datetime.combine(day, datetime.min.time()).replace(hour=12, minute=5),
+                result_value=value,
+            )
+
+        summaries = self.database.get_tracked_task_summaries()
+        pullups = next(item for item in summaries if item["name"] == "Pull-ups")
+        self.assertEqual(pullups["sessions"], 2)
+        self.assertEqual(pullups["total_value"], 19)
+        self.assertEqual(pullups["average_value"], 9.5)
+        self.assertEqual(pullups["best_value"], 11)
+        history = self.database.get_task_result_history("Pull-ups", "reps")
+        self.assertEqual([item["result_value"] for item in history], [11.0, 8.0])
+
+    def test_tracking_units_can_be_configured_for_custom_tasks(self) -> None:
+        task_id = self.database.add_task(
+            "Dead hang", "Hang from a bar with control.", "Strength", 1, 1.0, "seconds"
+        )
+        task = next(item for item in self.database.get_all_tasks() if item["id"] == task_id)
+        self.assertEqual(task["tracking_unit"], "seconds")
+        self.database.update_task(
+            task_id, "Dead hang", "Hang from a bar with control.", "Strength", 1, 1.0, "seconds"
+        )
+        task = next(item for item in self.database.get_all_tasks() if item["id"] == task_id)
+        self.assertEqual(task["tracking_unit"], "seconds")
+
+    def test_legacy_database_is_upgraded_and_existing_data_is_preserved(self) -> None:
+        legacy_path = Path(self.temp_dir.name) / "legacy.db"
+        with sqlite3.connect(legacy_path) as connection:
+            connection.executescript(
+                """
+                CREATE TABLE daily_plans (
+                    plan_date TEXT PRIMARY KEY, day_start INTEGER NOT NULL,
+                    day_end INTEGER NOT NULL, task_count INTEGER NOT NULL,
+                    min_gap_minutes INTEGER NOT NULL, created_at TEXT NOT NULL
+                );
+                CREATE TABLE busy_periods (
+                    id INTEGER PRIMARY KEY, plan_date TEXT NOT NULL,
+                    start_minute INTEGER NOT NULL, end_minute INTEGER NOT NULL,
+                    label TEXT NOT NULL DEFAULT 'Busy'
+                );
+                CREATE TABLE task_templates (
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
+                    category TEXT NOT NULL, duration_minutes INTEGER NOT NULL,
+                    weight REAL NOT NULL DEFAULT 1.0, enabled INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE reminders (
+                    id INTEGER PRIMARY KEY, plan_date TEXT NOT NULL, scheduled_at TEXT NOT NULL,
+                    template_id INTEGER, name TEXT NOT NULL, description TEXT NOT NULL,
+                    category TEXT NOT NULL, duration_minutes INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending', snoozed_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, completed_at TEXT, last_notified_at TEXT
+                );
+                INSERT INTO task_templates VALUES
+                    (1, 'Pull-ups', 'A set of pull-ups', 'upper body', 2, 1.0, 1);
+                INSERT INTO reminders VALUES
+                    (1, '2026-12-10', '2026-12-10T12:00:00', 1, 'Pull-ups',
+                     'A set of pull-ups', 'upper body', 2, 'pending', 0,
+                     '2026-12-10T08:00:00', NULL, NULL);
+                """
+            )
+
+        upgraded = Database(legacy_path)
+        migrated_task = upgraded.get_enabled_tasks()[0]
+        migrated_reminder = upgraded.get_reminder(1)
+        self.assertEqual(migrated_task.tracking_unit, "reps")
+        self.assertEqual(migrated_reminder["tracking_unit"], "reps")
+        self.assertIsNone(migrated_reminder["result_value"])
+        self.assertEqual(migrated_reminder["name"], "Pull-ups")
+
+    def test_negative_or_non_finite_results_are_rejected(self) -> None:
+        task = next(task for task in self.database.get_enabled_tasks() if task.name == "Pull-ups")
+        day = date(2026, 12, 10)
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 1, 60, [],
+            [ScheduledTask(datetime(2026, 12, 10, 12), task)],
+        )
+        reminder_id = int(self.database.get_reminders(day)[0]["id"])
+        with self.assertRaisesRegex(ValueError, "non-negative number"):
+            self.database.update_reminder(reminder_id, "complete", result_value=-1)
+        with self.assertRaisesRegex(ValueError, "non-negative number"):
+            self.database.update_reminder(reminder_id, "complete", result_value=float("nan"))
+
     def test_snooze_moves_reminder_forward(self) -> None:
         today = date(2026, 12, 10)
         task = self.database.get_enabled_tasks()[0]
