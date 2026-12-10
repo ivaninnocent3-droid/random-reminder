@@ -1,6 +1,6 @@
 # Random Reminder
 
-A small Windows system-tray app that asks for your availability once per day, schedules random activities in the free periods, and reminds you when they are due.
+A Windows system-tray app with a dark navy and blue interface. It asks for your availability once per day, schedules random activities in free periods, and reminds you when they are due.
 
 ## What it does
 
@@ -13,6 +13,8 @@ A small Windows system-tray app that asks for your availability once per day, sc
 - Keeps today's schedule and completion history in a local SQLite database.
 - Includes a task manager to add, edit, enable, disable and delete activities, with duration and selection-weight settings.
 - Continues running in the system tray when its windows are closed.
+- Uses a Windows single-instance mutex so launching it twice does not create duplicate tray icons.
+- Uses a dark navy interface with blue primary actions and high-contrast white text.
 
 The default tasks include pull-ups, press-ups, squats, planks, mobility breaks, short walks, reading, learning, desk tidying and water breaks. Exercise suggestions are deliberately written as manageable sets rather than repeated maximum-effort tests.
 
@@ -26,11 +28,11 @@ The default tasks include pull-ups, press-ups, squats, planks, mobility breaks, 
 
 1. Extract this folder somewhere that will stay on your computer, such as `C:\Users\<you>\Apps\random-reminder`. Do not move it after enabling startup.
 2. Double-click `setup.bat`. This creates a local Python virtual environment and installs the dependencies into it.
-3. Double-click `run.bat` to start the app once and check it.
+3. Double-click `run.bat` to start the app without leaving a console window open. For troubleshooting, use `run_debug.bat` to run it in a visible console.
 4. The daily availability window should appear. Enter your available hours, add busy periods, and generate the schedule.
 5. The app then sits in the system tray. Right-click its icon to open the dashboard, update today's availability, manage tasks, or exit.
 
-You can also start it from PowerShell with `.\.venv\Scripts\python.exe main.py`.
+You can also start it silently from PowerShell with `.\.venv\Scripts\pythonw.exe main.py`. For console output while troubleshooting, use `.\.venv\Scripts\python.exe main.py`.
 
 ## Start automatically when you sign in
 
@@ -41,7 +43,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\install_startup.ps1
 ```
 
-The installer uses the project's virtual environment and registers a Windows Task Scheduler task called **Random Reminder**. It will start the tray app at your next Windows sign-in. To remove it, run:
+The installer uses the project's virtual environment and registers a Windows Task Scheduler task called **Random Reminder**. The app also prevents a manually launched copy from running alongside the startup copy. It will start the tray app at your next Windows sign-in. To remove it, run:
 
 ```powershell
 .\uninstall_startup.ps1

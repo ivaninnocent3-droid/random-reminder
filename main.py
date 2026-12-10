@@ -16,11 +16,14 @@ from interface import AvailabilityWindow, DashboardWindow, ReminderWindow, TaskM
 from notifications import show_windows_toast
 from scheduler import BusyPeriod, generate_schedule
 from tray import TrayIcon
+from single_instance import acquire_single_instance, release_single_instance
+from theme import configure_theme
 
 
 class ReminderApp:
     def __init__(self) -> None:
         self.root = tk.Tk()
+        configure_theme(self.root)
         self.root.withdraw()
         self.database = Database()
         self.events: queue.Queue[tuple[str, object | None]] = queue.Queue()
@@ -230,6 +233,9 @@ def main() -> int:
     if platform.system() != "Windows":
         print("Random Reminder is designed for Windows. The scheduler tests can still run on other platforms.")
     try:
+        if not acquire_single_instance():
+            logging.info("Another Random Reminder instance is already running; this launch will exit.")
+            return 0
         app = ReminderApp()
         app.run()
         return 0
@@ -240,6 +246,8 @@ def main() -> int:
         except Exception:
             print(f"{APP_NAME} failed to start: {exc}")
         return 1
+    finally:
+        release_single_instance()
 
 
 if __name__ == "__main__":

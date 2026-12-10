@@ -9,6 +9,7 @@ from typing import Callable, Sequence
 from config import DEFAULT_DAY_END, DEFAULT_DAY_START, DEFAULT_MIN_GAP_MINUTES, DEFAULT_TASK_COUNT, SNOOZE_MINUTES
 from database import Database
 from scheduler import BusyPeriod, format_time, parse_time
+from theme import apply_window_theme
 
 
 class AvailabilityWindow:
@@ -38,6 +39,7 @@ class AvailabilityWindow:
 
         self._build()
         self._refresh_busy_list()
+        apply_window_theme(self.window)
         self.window.grab_set()
         self.window.focus_force()
 
@@ -45,7 +47,7 @@ class AvailabilityWindow:
         outer = ttk.Frame(self.window, padding=18)
         outer.pack(fill="both", expand=True)
 
-        ttk.Label(outer, text="What's your day looking like?", font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(outer, text="What's your day looking like?", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             outer,
             text="Tell Random Reminder when you're unavailable. It will choose task times in the gaps.",
@@ -60,7 +62,7 @@ class AvailabilityWindow:
         ttk.Entry(row, textvariable=self.day_start, width=9).pack(side="left", padx=(7, 18))
         ttk.Label(row, text="Until").pack(side="left")
         ttk.Entry(row, textvariable=self.day_end, width=9).pack(side="left", padx=7)
-        ttk.Label(day_frame, text="Use 24-hour time, for example 08:00 and 22:00.", foreground="#666666").pack(anchor="w", pady=(6, 0))
+        ttk.Label(day_frame, text="Use 24-hour time, for example 08:00 and 22:00.", style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
 
         settings_frame = ttk.LabelFrame(outer, text="Reminder settings", padding=10)
         settings_frame.pack(fill="x", pady=(0, 10))
@@ -100,7 +102,7 @@ class AvailabilityWindow:
         buttons = ttk.Frame(outer)
         buttons.pack(fill="x")
         ttk.Button(buttons, text="Cancel", command=self.window.destroy).pack(side="right")
-        ttk.Button(buttons, text="Generate today's schedule", command=self._save).pack(side="right", padx=(0, 8))
+        ttk.Button(buttons, text="Generate today's schedule", style="Accent.TButton", command=self._save).pack(side="right", padx=(0, 8))
 
     def _refresh_busy_list(self) -> None:
         self.busy_list.delete(0, tk.END)
@@ -207,10 +209,10 @@ class DashboardWindow:
         top.pack(fill="x")
         title_area = ttk.Frame(top)
         title_area.pack(side="left", fill="x", expand=True)
-        ttk.Label(title_area, text="Today's reminders", font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(title_area, text="Today's reminders", style="Title.TLabel").pack(anchor="w")
         self.summary = ttk.Label(title_area, text="")
         self.summary.pack(anchor="w", pady=(3, 0))
-        ttk.Button(top, text="Update availability", command=self.on_plan).pack(side="right", padx=(8, 0))
+        ttk.Button(top, text="Update availability", style="Accent.TButton", command=self.on_plan).pack(side="right", padx=(8, 0))
         ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right")
 
         table_frame = ttk.Frame(outer)
@@ -233,11 +235,12 @@ class DashboardWindow:
 
         actions = ttk.Frame(outer)
         actions.pack(fill="x")
-        ttk.Button(actions, text="Complete", command=lambda: self._action("complete")).pack(side="left")
+        ttk.Button(actions, text="Complete", style="Accent.TButton", command=lambda: self._action("complete")).pack(side="left")
         ttk.Button(actions, text=f"Snooze {SNOOZE_MINUTES} min", command=lambda: self._action("snooze")).pack(side="left", padx=8)
         ttk.Button(actions, text="Skip", command=lambda: self._action("skip")).pack(side="left")
-        ttk.Label(actions, text="Closing this window keeps the app running in the system tray.", foreground="#666666").pack(side="right")
+        ttk.Label(actions, text="Closing this window keeps the app running in the system tray.", style="Muted.TLabel").pack(side="right")
 
+        apply_window_theme(self.window)
         self.refresh()
         self.window.lift()
 
@@ -295,7 +298,7 @@ class TaskManagerWindow:
 
         outer = ttk.Frame(self.window, padding=16)
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="Manage your tasks", font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(outer, text="Manage your tasks", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             outer,
             text=(
@@ -329,7 +332,7 @@ class TaskManagerWindow:
 
         toolbar = ttk.Frame(outer)
         toolbar.pack(fill="x", pady=(12, 0))
-        ttk.Button(toolbar, text="Add task", command=self._add_task).pack(side="left")
+        ttk.Button(toolbar, text="Add task", style="Accent.TButton", command=self._add_task).pack(side="left")
         ttk.Button(toolbar, text="Edit", command=self._edit_selected).pack(side="left", padx=(7, 0))
         self.toggle_button = ttk.Button(toolbar, text="Disable", command=self._toggle_selected)
         self.toggle_button.pack(side="left", padx=(7, 0))
@@ -342,10 +345,11 @@ class TaskManagerWindow:
                 "Task changes apply to new schedules. Today's existing reminders are kept; "
                 "regenerate today's schedule from the availability window to use the changes today."
             ),
-            foreground="#666666",
+            style="Muted.TLabel",
             wraplength=800,
         ).pack(anchor="w", pady=(10, 0))
 
+        apply_window_theme(self.window)
         self.refresh()
         self.window.lift()
 
@@ -448,7 +452,7 @@ class TaskManagerWindow:
         ttk.Label(
             outer,
             text="A weight of 2.0 makes a task about twice as likely to be chosen as a task weighted 1.0.",
-            foreground="#666666",
+            style="Muted.TLabel",
             wraplength=450,
         ).pack(anchor="w", pady=(12, 0))
 
@@ -482,7 +486,8 @@ class TaskManagerWindow:
             dialog.destroy()
             self.refresh()
 
-        ttk.Button(buttons, text="Save task", command=save).pack(side="right", padx=(0, 8))
+        ttk.Button(buttons, text="Save task", style="Accent.TButton", command=save).pack(side="right", padx=(0, 8))
+        apply_window_theme(dialog)
         name_entry.focus_set()
 
     def _toggle_selected(self) -> None:
@@ -538,15 +543,16 @@ class ReminderWindow:
 
         outer = ttk.Frame(self.window, padding=18)
         outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="Time for a quick challenge", font=("Segoe UI", 14, "bold")).pack(anchor="w")
-        ttk.Label(outer, text=reminder["name"], font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(12, 4))
+        ttk.Label(outer, text="Time for a quick challenge", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(outer, text=reminder["name"], font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(12, 4))
         ttk.Label(outer, text=reminder["description"], wraplength=350, justify="left").pack(anchor="w")
-        ttk.Label(outer, text=f"Category: {reminder['category'].title()}  •  About {reminder['duration_minutes']} min", foreground="#666666").pack(anchor="w", pady=(8, 12))
+        ttk.Label(outer, text=f"Category: {reminder['category'].title()}  •  About {reminder['duration_minutes']} min", style="Muted.TLabel").pack(anchor="w", pady=(8, 12))
         buttons = ttk.Frame(outer)
         buttons.pack(fill="x", side="bottom")
         ttk.Button(buttons, text="Skip", command=lambda: self._choose("skip")).pack(side="left")
         ttk.Button(buttons, text=f"Snooze {SNOOZE_MINUTES} min", command=lambda: self._choose("snooze")).pack(side="right")
-        ttk.Button(buttons, text="Complete", command=lambda: self._choose("complete")).pack(side="right", padx=8)
+        ttk.Button(buttons, text="Complete", style="Accent.TButton", command=lambda: self._choose("complete")).pack(side="right", padx=8)
+        apply_window_theme(self.window)
         self.window.lift()
 
     def _choose(self, action: str) -> None:
