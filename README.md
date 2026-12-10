@@ -1,0 +1,86 @@
+# Random Reminder
+
+A small Windows system-tray app that asks for your availability once per day, schedules random activities in the free periods, and reminds you when they are due.
+
+## What it does
+
+- Starts when you sign in to Windows (after running the included startup installer).
+- Prompts you to enter your available day and any busy periods if you have not planned today yet.
+- Randomly schedules up to eight tasks, with a default of four and a default 60-minute minimum gap.
+- Avoids busy periods and makes sure each task's estimated duration fits in a free period.
+- Shows a Windows toast and an in-app popup when a task is due.
+- Lets you complete, snooze for 15 minutes, or skip a reminder.
+- Keeps today's schedule and completion history in a local SQLite database.
+- Includes a task manager to add, edit, enable, disable and delete activities, with duration and selection-weight settings.
+- Continues running in the system tray when its windows are closed.
+
+The default tasks include pull-ups, press-ups, squats, planks, mobility breaks, short walks, reading, learning, desk tidying and water breaks. Exercise suggestions are deliberately written as manageable sets rather than repeated maximum-effort tests.
+
+## Requirements
+
+- Windows 10 or Windows 11
+- Python 3.10 or later
+- Internet access only to install the Python dependencies; the app itself works locally
+
+## Install and run
+
+1. Extract this folder somewhere that will stay on your computer, such as `C:\Users\<you>\Apps\random-reminder`. Do not move it after enabling startup.
+2. Double-click `setup.bat`. This creates a local Python virtual environment and installs the dependencies into it.
+3. Double-click `run.bat` to start the app once and check it.
+4. The daily availability window should appear. Enter your available hours, add busy periods, and generate the schedule.
+5. The app then sits in the system tray. Right-click its icon to open the dashboard, update today's availability, manage tasks, or exit.
+
+You can also start it from PowerShell with `.\.venv\Scripts\python.exe main.py`.
+
+## Start automatically when you sign in
+
+Run PowerShell as your normal Windows user (administrator privileges should not be needed) and execute:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\install_startup.ps1
+```
+
+The installer uses the project's virtual environment and registers a Windows Task Scheduler task called **Random Reminder**. It will start the tray app at your next Windows sign-in. To remove it, run:
+
+```powershell
+.\uninstall_startup.ps1
+```
+
+If you prefer to start it manually, you do not need to run the startup installer.
+
+## Data and logs
+
+The database and log file are stored outside the project folder:
+
+- `%LOCALAPPDATA%\RandomReminder\reminders.db`
+- `%LOCALAPPDATA%\RandomReminder\app.log`
+
+This means updating or replacing the project folder will not normally delete your schedule history. The app does not upload your availability or activity history anywhere.
+
+## Scheduling rules
+
+- Candidate reminder times are selected in five-minute increments.
+- Reminders are scheduled only inside the available day and outside busy periods.
+- A task must fit inside its free interval based on its estimated duration.
+- The minimum gap is measured between reminder start times.
+- Overlapping busy periods are merged.
+- If the requested number of reminders cannot fit, the app creates a smaller valid schedule and tells you.
+- A reminder that is more than 25 minutes overdue when the app next checks is marked as missed rather than being delivered unexpectedly much later.
+
+## Run the scheduler tests
+
+From this folder:
+
+```powershell
+py -3 -m unittest discover -s tests -v
+```
+
+The tests cover time parsing, merging busy periods, avoiding busy windows, minimum spacing, task duration constraints, and task-template management and validation.
+
+## Current limitations
+
+- Task templates can be managed through the system-tray menu. Changes affect newly generated schedules; already-created reminders are retained until you regenerate that day's plan.
+- The Windows toast is a quick notification. Complete / Snooze / Skip buttons are provided in the app's popup window and dashboard.
+- If Windows is asleep or the app is closed at a scheduled time, reminders over 25 minutes old are marked missed when the app next runs.
+- Google Calendar and phone/ntfy integration are not included in this first version.
