@@ -82,9 +82,19 @@ def available_intervals(
 
 
 def choose_tasks(
-    tasks: Sequence[Task], count: int, rng: random.Random
+    tasks: Sequence[Task],
+    count: int,
+    rng: random.Random,
+    *,
+    prioritise_importance: bool = False,
 ) -> list[Task]:
-    """Choose tasks without repetition where possible, preferring category variety."""
+    """Choose tasks without repetition, balancing importance and variety.
+
+    The task list uses smaller priority numbers for more important activities.
+    Normal daily plans use priority as a probability bias; a reschedule uses a
+    strict priority-first order so the most important eligible activities win
+    when the remaining day cannot fit everything.
+    """
     if count <= 0 or not tasks:
         return []
 
@@ -92,23 +102,63 @@ def choose_tasks(
     chosen: list[Task] = []
     while remaining and len(chosen) < count:
         previous_category = chosen[-1].category if chosen else None
-        varied = [task for task in remaining if task.category != previous_category]
-        if not varied:
-            varied = remaining
-        # Prefer not to select two exercises that train the same recovery group
-        # when another activity is available. The placement phase still permits
-        # same-group tasks when their configured recovery gap genuinely fits.
-        recovery_varied = [
-            task for task in varied
-            if not task.recovery_group or task.recovery_hours <= 0
-            or all(
-                chosen_task.recovery_group.casefold() != task.recovery_group.casefold()
-                or max(chosen_task.recovery_hours, task.recovery_hours) <= 0
-                for chosen_task in chosen
-            )
-        ]
-        pool = recovery_varied or varied
-        weights = [max(0.01, float(task.weight)) for task in pool]
+
+        if prioritise_importance:
+            highest_priority = min(int(getattr(task, "priority", 100)) for task in remaining)
+            priority_pool = [
+                task for task in remaining
+                if int(getattr(task, "priority", 100)) == highest_priority
+            ]
+            # Prefer the top-ranked activities, while still falling back to a
+            # lower-ranked activity when every remaining top-ranked option would
+            # violate an existing recovery window.
+            varied = [task for task in priority_pool if task.category != previous_category]
+            top_pool = varied or priority_pool
+
+            def recovery_compatible(task: Task) -> bool:
+                return (
+                    not task.recovery_group or task.recovery_hours <= 0
+                    or all(
+                        chosen_task.recovery_group.casefold() != task.recovery_group.casefold()
+                        or max(chosen_task.recovery_hours, task.recovery_hours) <= 0
+                        for chosen_task in chosen
+                    )
+                )
+
+            recovery_top = [task for task in top_pool if recovery_compatible(task)]
+            if recovery_top:
+                pool = recovery_top
+            else:
+                lower_ranked = [task for task in remaining if task not in priority_pool]
+                varied_fallback = [task for task in lower_ranked if task.category != previous_category]
+                fallback_pool = varied_fallback or lower_ranked
+                recovery_fallback = [task for task in fallback_pool if recovery_compatible(task)]
+                pool = recovery_fallback or top_pool
+            weights = [max(0.01, float(task.weight)) for task in pool]
+        else:
+            varied = [task for task in remaining if task.category != previous_category]
+            if not varied:
+                varied = remaining
+            # Prefer not to select two exercises that train the same recovery group
+            # when another activity is available. Placement still permits same-group
+            # tasks when their configured recovery gap genuinely fits.
+            recovery_varied = [
+                task for task in varied
+                if not task.recovery_group or task.recovery_hours <= 0
+                or all(
+                    chosen_task.recovery_group.casefold() != task.recovery_group.casefold()
+                    or max(chosen_task.recovery_hours, task.recovery_hours) <= 0
+                    for chosen_task in chosen
+                )
+            ]
+            pool = recovery_varied or varied
+            highest_priority = min(int(getattr(task, "priority", 100)) for task in pool)
+            weights = [
+                max(0.01, float(task.weight)) /
+                (1.0 + max(0, int(getattr(task, "priority", 100)) - highest_priority) / 500.0)
+                for task in pool
+            ]
+
         selected = rng.choices(pool, weights=weights, k=1)[0]
         chosen.append(selected)
         remaining.remove(selected)
@@ -160,6 +210,7 @@ def generate_schedule(
     granularity_minutes: int = 5,
     max_attempts: int = 300,
     recent_sessions: Sequence[dict] = (),
+    prioritise_importance: bool = False,
 ) -> list[ScheduledTask]:
     """Generate a random schedule that avoids busy periods and minimum-gap conflicts.
 
@@ -207,7 +258,9 @@ def generate_schedule(
         if has_candidate:
             available_tasks.append(task)
 
-    selected_tasks = choose_tasks(available_tasks, task_count, rng)
+    selected_tasks = choose_tasks(
+        available_tasks, task_count, rng, prioritise_importance=prioritise_importance
+    )
     if not selected_tasks:
         return []
 
@@ -244,11 +297,20 @@ def generate_schedule(
         if not possible:
             continue
 
-        # Most constrained tasks are placed first; ties are randomised on each try.
+        # For a reschedule, higher-importance tasks are placed first. Otherwise,
+        # place the most constrained tasks first to maximise the number that fit.
         for _attempt in range(max_attempts):
             task_order = list(range(len(subset)))
             rng.shuffle(task_order)
-            task_order.sort(key=lambda index: len(candidates_by_index[index]))
+            if prioritise_importance:
+                task_order.sort(
+                    key=lambda index: (
+                        int(getattr(subset[index], "priority", 100)),
+                        len(candidates_by_index[index]),
+                    )
+                )
+            else:
+                task_order.sort(key=lambda index: len(candidates_by_index[index]))
             assigned: dict[int, int] = {}
             success = True
 
@@ -265,7 +327,13 @@ def generate_schedule(
                 if not available:
                     success = False
                     break
-                assigned[task_index] = rng.choice(available)
+                if prioritise_importance:
+                    # Give higher-ranked tasks an earlier window, while retaining
+                    # some randomness instead of always choosing the first slot.
+                    early_window = available[:max(1, min(12, (len(available) + 3) // 4))]
+                    assigned[task_index] = rng.choice(early_window)
+                else:
+                    assigned[task_index] = rng.choice(available)
 
             if success:
                 result = [

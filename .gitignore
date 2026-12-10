@@ -8,11 +8,11 @@ venv/
 env/
 
 # Local database and user data
-data/*.db
-data/*.sqlite
-data/*.sqlite3
+*.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
 
 # Secrets
 .env
@@ -21,11 +21,9 @@ data/*.sqlite3
 *.pem
 *.key
 
-# Logs
+# Logs and test outputs
 *.log
 logs/
-
-# Development tools
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

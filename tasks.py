@@ -15,6 +15,7 @@ class Task:
     tracking_unit: str = ""
     recovery_group: str = ""
     recovery_hours: float = 0.0
+    priority: int = 100  # Smaller numbers are more important.
 
 
 DEFAULT_TASKS: tuple[Task, ...] = (

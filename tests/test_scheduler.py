@@ -96,6 +96,44 @@ class SchedulerTests(unittest.TestCase):
         self.assertLessEqual(len(result), 2)
         self.assertGreaterEqual(len(result), 1)
 
+
+    def test_priority_first_schedule_selects_highest_importance_tasks_first(self) -> None:
+        from tasks import Task
+
+        high = Task(20, "Important", "Important", "productivity", 2, 1.0, priority=10)
+        low = Task(21, "Optional", "Optional", "learning", 2, 1.0, priority=200)
+        result = generate_schedule(
+            date(2026, 12, 10), 8 * 60, 16 * 60, [], [low, high],
+            task_count=2, min_gap_minutes=30, rng=random.Random(22),
+            prioritise_importance=True,
+        )
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0].task.name, "Important")
+        self.assertLess(result[0].scheduled_at, result[1].scheduled_at)
+
+
+    def test_priority_first_falls_back_when_top_ranked_tasks_need_recovery(self) -> None:
+        high_first = Task(40, "Pull-ups", "Pull-ups", "upper body", 2, 1.0, "reps", "upper body", 8.0, 1)
+        high_second = Task(41, "Press-ups", "Press-ups", "upper body", 2, 1.0, "reps", "upper body", 8.0, 2)
+        lower = Task(42, "Read", "Read", "learning", 5, 1.0, "minutes", "", 0.0, 3)
+        result = generate_schedule(
+            date(2026, 12, 10), 8 * 60, 14 * 60, [],
+            [high_first, high_second, lower], task_count=2, min_gap_minutes=30,
+            rng=random.Random(7), prioritise_importance=True,
+        )
+        self.assertEqual(len(result), 2)
+        self.assertEqual({item.task.name for item in result}, {"Pull-ups", "Read"})
+
+    def test_priority_first_selection_chooses_higher_rank_when_only_one_fits(self) -> None:
+        high = Task(30, "Important", "Important", "productivity", 2, 1.0, priority=1)
+        low = Task(31, "Optional", "Optional", "learning", 2, 1.0, priority=500)
+        result = generate_schedule(
+            date(2026, 12, 10), 8 * 60, 9 * 60, [], [low, high],
+            task_count=1, min_gap_minutes=30, rng=random.Random(3),
+            prioritise_importance=True,
+        )
+        self.assertEqual([item.task.name for item in result], ["Important"])
+
     def test_recent_completed_upper_body_work_blocks_same_group_tasks(self) -> None:
         tasks = [
             Task(1, "Pull-ups", "Pull-ups", "upper body", 2, 1.0, "reps", "upper body", 8.0),

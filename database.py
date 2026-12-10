@@ -69,6 +69,7 @@ class Database:
                     tracking_unit TEXT NOT NULL DEFAULT '',
                     recovery_group TEXT NOT NULL DEFAULT '',
                     recovery_hours REAL NOT NULL DEFAULT 0,
+                    priority INTEGER NOT NULL DEFAULT 100,
                     enabled INTEGER NOT NULL DEFAULT 1
                 );
 
@@ -174,6 +175,20 @@ class Database:
                     ],
                 )
 
+            task_columns = {
+                row["name"] for row in connection.execute("PRAGMA table_info(task_templates)").fetchall()
+            }
+            if "priority" not in task_columns:
+                connection.execute("ALTER TABLE task_templates ADD COLUMN priority INTEGER NOT NULL DEFAULT 100")
+                # Preserve a predictable initial order for existing task lists.
+                ordered_ids = connection.execute(
+                    "SELECT id FROM task_templates ORDER BY id"
+                ).fetchall()
+                connection.executemany(
+                    "UPDATE task_templates SET priority=? WHERE id=?",
+                    [(index * 100, row["id"]) for index, row in enumerate(ordered_ids, start=1)],
+                )
+
             reminder_columns = {
                 row["name"] for row in connection.execute("PRAGMA table_info(reminders)").fetchall()
             }
@@ -225,12 +240,13 @@ class Database:
                 connection.executemany(
                     """INSERT INTO task_templates
                        (name, description, category, duration_minutes, weight, tracking_unit,
-                        recovery_group, recovery_hours, enabled)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                        recovery_group, recovery_hours, priority, enabled)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
                     [
                         (task.name, task.description, task.category, task.duration_minutes,
-                         task.weight, task.tracking_unit, task.recovery_group, task.recovery_hours)
-                        for task in DEFAULT_TASKS
+                         task.weight, task.tracking_unit, task.recovery_group, task.recovery_hours,
+                         index * 100)
+                        for index, task in enumerate(DEFAULT_TASKS, start=1)
                     ],
                 )
 
@@ -258,8 +274,8 @@ class Database:
         with self._connect() as connection:
             rows = connection.execute(
                 """SELECT id, name, description, category, duration_minutes, weight, tracking_unit,
-                          recovery_group, recovery_hours
-                   FROM task_templates WHERE enabled = 1 ORDER BY id"""
+                          recovery_group, recovery_hours, priority
+                   FROM task_templates WHERE enabled = 1 ORDER BY priority, id"""
             ).fetchall()
         return [
             Task(
@@ -272,6 +288,7 @@ class Database:
                 tracking_unit=row["tracking_unit"],
                 recovery_group=row["recovery_group"],
                 recovery_hours=row["recovery_hours"],
+                priority=row["priority"],
             )
             for row in rows
         ]
@@ -281,8 +298,8 @@ class Database:
         with self._connect() as connection:
             rows = connection.execute(
                 """SELECT id, name, description, category, duration_minutes, weight,
-                          tracking_unit, recovery_group, recovery_hours, enabled
-                   FROM task_templates ORDER BY category COLLATE NOCASE, name COLLATE NOCASE"""
+                          tracking_unit, recovery_group, recovery_hours, priority, enabled
+                   FROM task_templates ORDER BY priority, id"""
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -355,8 +372,9 @@ class Database:
             cursor = connection.execute(
                 """INSERT INTO task_templates
                    (name, description, category, duration_minutes, weight, tracking_unit,
-                    recovery_group, recovery_hours, enabled)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                    recovery_group, recovery_hours, priority, enabled)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?,
+                           (SELECT COALESCE(MAX(priority), 0) + 100 FROM task_templates), 1)""",
                 fields,
             )
             return int(cursor.lastrowid)
@@ -423,6 +441,40 @@ class Database:
                 if enabled_count <= 1:
                     raise ValueError("At least one task must remain enabled.")
             connection.execute("DELETE FROM task_templates WHERE id=?", (int(task_id),))
+            # Compact the ordering so new tasks continue to append cleanly.
+            ordered = connection.execute("SELECT id FROM task_templates ORDER BY priority, id").fetchall()
+            connection.executemany(
+                "UPDATE task_templates SET priority=? WHERE id=?",
+                [(index * 100, row["id"]) for index, row in enumerate(ordered, start=1)],
+            )
+
+    def move_task_priority(self, task_id: int, direction: int) -> bool:
+        """Move a task up (-1) or down (+1) in the importance order."""
+        if direction not in (-1, 1):
+            raise ValueError("Direction must be -1 (up) or 1 (down).")
+        with self._connect() as connection:
+            ordered = connection.execute(
+                "SELECT id, priority FROM task_templates ORDER BY priority, id"
+            ).fetchall()
+            ids = [int(row["id"]) for row in ordered]
+            try:
+                index = ids.index(int(task_id))
+            except ValueError:
+                raise KeyError(f"Task {task_id} does not exist.") from None
+            other_index = index + direction
+            if not 0 <= other_index < len(ordered):
+                return False
+            first = ordered[index]
+            second = ordered[other_index]
+            connection.execute(
+                "UPDATE task_templates SET priority=? WHERE id=?",
+                (int(second["priority"]), int(first["id"])),
+            )
+            connection.execute(
+                "UPDATE task_templates SET priority=? WHERE id=?",
+                (int(first["priority"]), int(second["id"])),
+            )
+            return True
 
     def save_day_plan(
         self,
@@ -481,6 +533,77 @@ class Database:
                 ],
             )
 
+    def reschedule_day_plan(
+        self,
+        plan_date: date,
+        day_start: int,
+        day_end: int,
+        task_count: int,
+        min_gap_minutes: int,
+        busy_periods: Sequence[BusyPeriod],
+        scheduled_tasks: Sequence[ScheduledTask],
+    ) -> list[int]:
+        """Replace only unfinished reminders, preserving completed work and its results.
+
+        Existing pending/notified reminders are marked as rescheduled instead of
+        deleted. This keeps auditability and, importantly, never cascades into
+        activity_sessions linked to completed reminders.
+        """
+        date_text = self._date_text(plan_date)
+        now_text = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """INSERT INTO daily_plans
+                   (plan_date, day_start, day_end, task_count, min_gap_minutes, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(plan_date) DO UPDATE SET
+                     day_start=excluded.day_start, day_end=excluded.day_end,
+                     task_count=excluded.task_count, min_gap_minutes=excluded.min_gap_minutes,
+                     created_at=excluded.created_at""",
+                (date_text, day_start, day_end, task_count, min_gap_minutes, now_text),
+            )
+            old_rows = connection.execute(
+                "SELECT id FROM reminders WHERE plan_date=? AND status IN ('pending', 'notified')",
+                (date_text,),
+            ).fetchall()
+            replaced_ids = [int(row["id"]) for row in old_rows]
+            if replaced_ids:
+                connection.executemany(
+                    "UPDATE reminders SET status='rescheduled' WHERE id=?",
+                    [(reminder_id,) for reminder_id in replaced_ids],
+                )
+            connection.execute("DELETE FROM busy_periods WHERE plan_date=?", (date_text,))
+            connection.executemany(
+                """INSERT INTO busy_periods (plan_date, start_minute, end_minute, label)
+                   VALUES (?, ?, ?, ?)""",
+                [(date_text, item.start_minute, item.end_minute, item.label) for item in busy_periods],
+            )
+            connection.executemany(
+                """INSERT INTO reminders
+                   (plan_date, scheduled_at, template_id, name, description, category,
+                    duration_minutes, tracking_unit, recovery_group, recovery_hours,
+                    status, snoozed_count, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)""",
+                [
+                    (
+                        date_text,
+                        item.scheduled_at.isoformat(timespec="seconds"),
+                        item.task.id,
+                        item.task.name,
+                        item.task.description,
+                        item.task.category,
+                        item.task.duration_minutes,
+                        item.task.tracking_unit,
+                        item.task.recovery_group,
+                        item.task.recovery_hours,
+                        now_text,
+                    )
+                    for item in scheduled_tasks
+                ],
+            )
+        return replaced_ids
+
     def get_reminders(self, plan_date: date) -> list[dict]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -489,6 +612,21 @@ class Database:
                 (self._date_text(plan_date),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_completed_task_template_ids(self, plan_date: date) -> set[int]:
+        """Return task templates completed through reminders or manual logs on a day."""
+        start_text = datetime.combine(plan_date, datetime.min.time()).isoformat(timespec="seconds")
+        end_text = datetime.combine(plan_date + timedelta(days=1), datetime.min.time()).isoformat(timespec="seconds")
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT template_id AS task_id FROM reminders
+                   WHERE plan_date=? AND status='completed' AND template_id IS NOT NULL
+                   UNION
+                   SELECT task_template_id AS task_id FROM activity_sessions
+                   WHERE completed_at>=? AND completed_at<? AND task_template_id IS NOT NULL""",
+                (self._date_text(plan_date), start_text, end_text),
+            ).fetchall()
+        return {int(row["task_id"]) for row in rows}
 
     def claim_due_reminders(
         self, now: datetime, grace_minutes: int = 25
@@ -816,7 +954,7 @@ class Database:
         with self._connect() as connection:
             rows = connection.execute(
                 """SELECT status, COUNT(*) AS amount FROM reminders
-                   WHERE plan_date = ? GROUP BY status""",
+                   WHERE plan_date = ? AND status <> 'rescheduled' GROUP BY status""",
                 (self._date_text(plan_date),),
             ).fetchall()
         for row in rows:

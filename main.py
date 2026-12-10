@@ -82,42 +82,80 @@ class ReminderApp:
         busy_periods: list[BusyPeriod] | tuple[BusyPeriod, ...],
     ) -> tuple[int, int]:
         today = date.today()
-        tasks = self.database.get_enabled_tasks()
-        # Do not create reminders for parts of the day that have already passed.
         now = datetime.now()
+        existing_plan = self.database.get_plan(today)
+        rescheduling = existing_plan is not None
+        tasks = self.database.get_enabled_tasks()
+        requested_count = task_count
+
+        if rescheduling:
+            existing_reminders = self.database.get_reminders(today)
+            terminal_statuses = {"completed", "skipped", "missed"}
+            accounted_for = sum(
+                1 for reminder in existing_reminders if reminder["status"] in terminal_statuses
+            )
+            requested_count = max(0, task_count - accounted_for)
+
+            # Do not schedule the same task again if it has already been completed
+            # today. Completed result/session rows are never touched by rescheduling.
+            completed_template_ids = self.database.get_completed_task_template_ids(today)
+            tasks = [task for task in tasks if task.id not in completed_template_ids]
+
+        # Do not create reminders for parts of the day that have already passed.
         now_minutes = now.hour * 60 + now.minute
-        earliest = ((now_minutes + 5 + 4) // 5) * 5  # At least five minutes from now, rounded up.
+        earliest = ((now_minutes + 5 + 4) // 5) * 5
         effective_start = max(day_start, earliest)
         schedule = []
-        if effective_start < day_end:
+        if effective_start < day_end and requested_count > 0:
             schedule = generate_schedule(
                 plan_date=today,
                 day_start=effective_start,
                 day_end=day_end,
                 busy_periods=busy_periods,
                 tasks=tasks,
-                task_count=task_count,
+                task_count=requested_count,
                 min_gap_minutes=min_gap,
+                prioritise_importance=rescheduling,
                 recent_sessions=self.database.get_recent_completed_activities(
                     now - timedelta(hours=168)
                 ),
             )
-        self.database.save_day_plan(
-            plan_date=today,
-            day_start=day_start,
-            day_end=day_end,
-            task_count=task_count,
-            min_gap_minutes=min_gap,
-            busy_periods=busy_periods,
-            scheduled_tasks=schedule,
-        )
-        if self.dashboard_window is not None:
-            try:
-                if self.dashboard_window.window.winfo_exists():
-                    self.dashboard_window.refresh()
-            except tk.TclError:
-                self.dashboard_window = None
-        return len(schedule), task_count
+
+        if rescheduling:
+            replaced_ids = self.database.reschedule_day_plan(
+                plan_date=today,
+                day_start=day_start,
+                day_end=day_end,
+                task_count=task_count,
+                min_gap_minutes=min_gap,
+                busy_periods=busy_periods,
+                scheduled_tasks=schedule,
+            )
+            # Dismiss stale reminder/completion windows for reminders that were
+            # replaced. Their database records remain for auditability.
+            for reminder_id in replaced_ids:
+                popup = self.popup_windows.get(reminder_id)
+                if popup is not None:
+                    popup.close()
+                completion = self.completion_windows.pop(reminder_id, None)
+                if completion is not None:
+                    try:
+                        completion.window.destroy()
+                    except tk.TclError:
+                        pass
+        else:
+            self.database.save_day_plan(
+                plan_date=today,
+                day_start=day_start,
+                day_end=day_end,
+                task_count=task_count,
+                min_gap_minutes=min_gap,
+                busy_periods=busy_periods,
+                scheduled_tasks=schedule,
+            )
+
+        self._refresh_open_windows()
+        return len(schedule), requested_count
 
     def _show_task_manager(self) -> None:
         try:

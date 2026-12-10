@@ -17,11 +17,13 @@ A Windows system-tray app with a dark navy and blue interface. It asks for your 
 - Lets you manually add a completed activity, correct a result or date, and remove an accidental session.
 - Supports personal goals for best single result, weekly totals and sessions per week.
 - Uses configurable recovery groups and rest periods to avoid scheduling similar demanding activities too close together.
+- Lets you rank every task by importance using Move up / Move down in Manage tasks; higher-ranked activities are favoured in normal schedules.
+- If you change today's availability, intelligently reschedules only the unfinished reminders, gives higher-priority tasks the first choice of remaining slots, and preserves completed work and logged results.
 - Continues running in the system tray when its windows are closed.
 - Uses a Windows single-instance mutex so launching it twice does not create duplicate tray icons.
 - Uses a dark navy interface with blue primary actions and high-contrast white text.
 
-The default tasks include pull-ups, press-ups, squats, planks, mobility breaks, short walks, reading, learning, desk tidying and water breaks. Tracked tasks start with sensible result units: reps, seconds, minutes or glasses. You can change a task's result unit in **Manage tasks**, or leave it blank to complete it without a result prompt. Exercise tasks also have default recovery groups and rest periods (8 hours for upper/lower body, 4 hours for core). Adjust these in **Manage tasks**: tasks with the same recovery group are held back after recent completed work until the longest applicable rest period has passed. The scheduler also avoids putting two tasks from the same recovery group inside one another's recovery window. Exercise suggestions are deliberately written as manageable sets rather than repeated maximum-effort tests.
+The default tasks include pull-ups, press-ups, squats, planks, mobility breaks, short walks, reading, learning, desk tidying and water breaks. Tracked tasks start with sensible result units: reps, seconds, minutes or glasses. You can change a task's result unit in **Manage tasks**, or leave it blank to complete it without a result prompt. Exercise tasks also have default recovery groups and rest periods (8 hours for upper/lower body, 4 hours for core). Adjust these in **Manage tasks**: tasks with the same recovery group are held back after recent completed work until the longest applicable rest period has passed. The scheduler also avoids putting two tasks from the same recovery group inside one another's recovery window. In **Manage tasks**, the list is ordered by importance; select an activity and use **Move up** or **Move down** to reorder it. The first task is highest priority. Normal plans favour higher-ranked activities while retaining randomness; rescheduling uses a strict priority-first selection and gives higher-priority tasks earlier remaining slots. Exercise suggestions are deliberately written as manageable sets rather than repeated maximum-effort tests.
 
 ## Requirements
 
@@ -83,11 +85,13 @@ From this folder:
 py -3 -m unittest discover -s tests -v
 ```
 
-The tests cover time parsing, merging busy periods, avoiding busy windows, minimum spacing, recovery-aware scheduling, task duration constraints, task-template management, manual and reminder-based session logging, editing and deleting results, personal goals, performance summaries and database migrations.
+The tests cover time parsing, merging busy periods, avoiding busy windows, minimum spacing, recovery-aware and priority-aware scheduling, task duration constraints, task ordering and movement, safe same-day rescheduling that preserves completed results, task-template management, manual and reminder-based session logging, editing and deleting results, personal goals, performance summaries and database migrations.
 
 ## Current limitations
 
 - Task templates can be managed through the system-tray menu. Changes affect newly generated schedules; already-created reminders keep the task details and tracking unit they were created with.
+- Updating availability after creating today's plan asks for confirmation, marks only pending/notified reminders as replaced, and generates a new schedule for the remaining time. Completed, skipped and missed reminders are preserved; completed task results and manual sessions are never deleted. Tasks already completed today are not selected again.
+- Priority order applies immediately to future plans. To apply a changed task order to the rest of today's plan, open **Plan today's availability** and save the plan to reschedule the remainder.
 - Completing a tracked reminder opens a result prompt. You can save the number or complete without logging it. Only saved results appear in Progress & history. The Progress window also allows manual entries and edits to tracked sessions.
 - Personal goals are per task template: best single result, weekly total, or number of logged sessions per week. Weekly periods start on Monday.
 - Recovery-aware scheduling uses completed reminders (including completions without a result) and manually logged sessions from the last seven days. It only compares tasks that share a configured recovery group.

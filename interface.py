@@ -50,7 +50,10 @@ class AvailabilityWindow:
         ttk.Label(outer, text="What's your day looking like?", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             outer,
-            text="Tell Random Reminder when you're unavailable. It will choose task times in the gaps.",
+            text=(
+                "Tell Random Reminder when you're unavailable. It will choose task times in the gaps. "
+                "When you change today's plan, completed work stays saved and unfinished reminders are intelligently rescheduled."
+            ),
             wraplength=510,
         ).pack(anchor="w", pady=(5, 14))
 
@@ -102,7 +105,8 @@ class AvailabilityWindow:
         buttons = ttk.Frame(outer)
         buttons.pack(fill="x")
         ttk.Button(buttons, text="Cancel", command=self.window.destroy).pack(side="right")
-        ttk.Button(buttons, text="Generate today's schedule", style="Accent.TButton", command=self._save).pack(side="right", padx=(0, 8))
+        action_text = "Reschedule remaining tasks" if self.is_replacing_plan else "Generate today's schedule"
+        ttk.Button(buttons, text=action_text, style="Accent.TButton", command=self._save).pack(side="right", padx=(0, 8))
 
     def _refresh_busy_list(self) -> None:
         self.busy_list.delete(0, tk.END)
@@ -143,14 +147,6 @@ class AvailabilityWindow:
         self._refresh_busy_list()
 
     def _save(self) -> None:
-        if self.is_replacing_plan:
-            confirmed = messagebox.askyesno(
-                "Replace today's schedule?",
-                "This will generate a new schedule and clear the completion status of today's existing reminders. Continue?",
-                parent=self.window,
-            )
-            if not confirmed:
-                return
         try:
             day_start = parse_time(self.day_start.get())
             day_end = parse_time(self.day_end.get())
@@ -169,6 +165,16 @@ class AvailabilityWindow:
             messagebox.showerror("Check your settings", str(exc), parent=self.window)
             return
 
+        if self.is_replacing_plan:
+            confirmed = messagebox.askyesno(
+                "Reschedule the rest of today?",
+                "Unfinished reminders will be replaced using your new availability and task priorities. "
+                "Completed tasks, logged results and skipped tasks will be kept. Continue?",
+                parent=self.window,
+            )
+            if not confirmed:
+                return
+
         try:
             actual, requested = self.on_save(day_start, day_end, count, gap, self.busy_periods)
         except Exception as exc:  # Keep the setup window open if saving fails.
@@ -176,13 +182,26 @@ class AvailabilityWindow:
             return
 
         if actual < requested:
+            title = "Fewer tasks could fit" if self.is_replacing_plan else "A smaller schedule was created"
             messagebox.showwarning(
-                "A smaller schedule was created",
-                f"Only {actual} task(s) could fit while respecting your busy periods and minimum gap. You can widen your available day or reduce the minimum gap.",
+                title,
+                f"{actual} of {requested} remaining task(s) could fit into the time left, "
+                "while respecting busy periods, task priority, recovery rules and the minimum gap.",
+                parent=self.window,
+            )
+        elif self.is_replacing_plan:
+            messagebox.showinfo(
+                "Remaining day rescheduled",
+                f"Your remaining {actual} reminder(s) have been rescheduled. "
+                "Completed work and logged results were preserved.",
                 parent=self.window,
             )
         else:
-            messagebox.showinfo("Today's schedule is ready", f"Your {actual} reminders have been scheduled. They'll appear at random times during your available periods.", parent=self.window)
+            messagebox.showinfo(
+                "Today's schedule is ready",
+                f"Your {actual} reminders have been scheduled. They'll appear at random times during your available periods.",
+                parent=self.window,
+            )
         self.window.destroy()
 
 
@@ -250,7 +269,10 @@ class DashboardWindow:
     def refresh(self) -> None:
         today = date.today()
         plan = self.database.get_plan(today)
-        reminders = self.database.get_reminders(today)
+        reminders = [
+            item for item in self.database.get_reminders(today)
+            if item["status"] != "rescheduled"
+        ]
         counts = self.database.get_daily_counts(today)
         for item in self.table.get_children():
             self.table.delete(item)
@@ -260,6 +282,7 @@ class DashboardWindow:
             "completed": "Completed",
             "skipped": "Skipped",
             "missed": "Missed",
+            "rescheduled": "Replaced",
         }
         for reminder in reminders:
             scheduled = datetime.fromisoformat(reminder["scheduled_at"])
@@ -305,17 +328,18 @@ class TaskManagerWindow:
         ttk.Label(
             outer,
             text=(
-                "Choose which activities can be scheduled. Selection weight controls relative likelihood: "
-                "1.0 is normal, 2.0 is roughly twice as likely."
+                "Every activity is listed below, including disabled tasks. Move tasks up or down to set importance: "
+                "the top of the list is most important and gets favoured when reminders are selected or rescheduled."
             ),
             wraplength=800,
         ).pack(anchor="w", pady=(4, 12))
 
         table_frame = ttk.Frame(outer)
         table_frame.pack(fill="both", expand=True)
-        columns = ("name", "category", "duration", "metric", "weight", "recovery_group", "recovery", "enabled")
+        columns = ("priority", "name", "category", "duration", "metric", "weight", "recovery_group", "recovery", "enabled")
         self.table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
         headings = {
+            "priority": "Order",
             "name": "Task",
             "category": "Category",
             "duration": "Duration",
@@ -325,7 +349,7 @@ class TaskManagerWindow:
             "recovery": "Rest period",
             "enabled": "Status",
         }
-        widths = {"name": 190, "category": 110, "duration": 80, "metric": 120,
+        widths = {"priority": 55, "name": 190, "category": 110, "duration": 80, "metric": 120,
                   "weight": 100, "recovery_group": 140, "recovery": 90, "enabled": 80}
         for column in columns:
             self.table.heading(column, text=headings[column])
@@ -343,14 +367,18 @@ class TaskManagerWindow:
         ttk.Button(toolbar, text="Edit", command=self._edit_selected).pack(side="left", padx=(7, 0))
         self.toggle_button = ttk.Button(toolbar, text="Disable", command=self._toggle_selected)
         self.toggle_button.pack(side="left", padx=(7, 0))
+        self.move_up_button = ttk.Button(toolbar, text="Move up ↑", command=lambda: self._move_selected(-1))
+        self.move_up_button.pack(side="left", padx=(18, 0))
+        self.move_down_button = ttk.Button(toolbar, text="Move down ↓", command=lambda: self._move_selected(1))
+        self.move_down_button.pack(side="left", padx=(7, 0))
         ttk.Button(toolbar, text="Delete", command=self._delete_selected).pack(side="left", padx=(7, 0))
         ttk.Button(toolbar, text="Close", command=self.window.destroy).pack(side="right")
 
         ttk.Label(
             outer,
             text=(
-                "Task changes apply to new schedules. Today's existing reminders are kept; "
-                "regenerate today's schedule from the availability window to use the changes today."
+                "Use Move up / Move down to reorder importance. New plans favour higher-ranked tasks; "
+                "changing today's availability will reschedule unfinished reminders and preserve completed work."
             ),
             style="Muted.TLabel",
             wraplength=800,
@@ -364,7 +392,7 @@ class TaskManagerWindow:
         for item in self.table.get_children():
             self.table.delete(item)
         self.tasks_by_id.clear()
-        for task in self.database.get_all_tasks():
+        for position, task in enumerate(self.database.get_all_tasks(), start=1):
             task_id = int(task["id"])
             self.tasks_by_id[task_id] = task
             self.table.insert(
@@ -372,6 +400,7 @@ class TaskManagerWindow:
                 "end",
                 iid=str(task_id),
                 values=(
+                    f"#{position}",
                     task["name"],
                     task["category"].title(),
                     f"{task['duration_minutes']} min",
@@ -394,11 +423,35 @@ class TaskManagerWindow:
         task = self._selected_task()
         if task is None:
             self.toggle_button.configure(text="Enable / disable", state="disabled")
-        else:
-            self.toggle_button.configure(
-                text="Disable" if task["enabled"] else "Enable",
-                state="normal",
-            )
+            self.move_up_button.configure(state="disabled")
+            self.move_down_button.configure(state="disabled")
+            return
+
+        self.toggle_button.configure(
+            text="Disable" if task["enabled"] else "Enable",
+            state="normal",
+        )
+        ordered_ids = [int(item["id"]) for item in self.database.get_all_tasks()]
+        index = ordered_ids.index(int(task["id"]))
+        self.move_up_button.configure(state="normal" if index > 0 else "disabled")
+        self.move_down_button.configure(state="normal" if index < len(ordered_ids) - 1 else "disabled")
+
+    def _move_selected(self, direction: int) -> None:
+        task = self._selected_task()
+        if task is None:
+            return
+        try:
+            moved = self.database.move_task_priority(int(task["id"]), direction)
+        except (ValueError, KeyError) as exc:
+            messagebox.showerror("Couldn't reorder task", str(exc), parent=self.window)
+            return
+        if moved:
+            task_id = str(task["id"])
+            self.refresh()
+            if self.table.exists(task_id):
+                self.table.selection_set(task_id)
+                self.table.focus(task_id)
+                self.table.see(task_id)
 
     def _add_task(self) -> None:
         self._open_editor(None)

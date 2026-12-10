@@ -118,6 +118,78 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.database.get_reminders(today)[0]["status"], "notified")
 
 
+
+    def test_task_priority_order_can_be_rearranged_and_new_tasks_append(self) -> None:
+        initial = self.database.get_all_tasks()
+        self.assertGreaterEqual(len(initial), 2)
+        first_id = int(initial[0]["id"])
+        second_id = int(initial[1]["id"])
+
+        self.assertTrue(self.database.move_task_priority(second_id, -1))
+        reordered = self.database.get_all_tasks()
+        self.assertEqual(int(reordered[0]["id"]), second_id)
+        self.assertEqual(int(reordered[1]["id"]), first_id)
+
+        self.assertFalse(self.database.move_task_priority(second_id, -1))
+        self.assertTrue(self.database.move_task_priority(second_id, 1))
+        self.assertEqual(int(self.database.get_all_tasks()[0]["id"]), first_id)
+
+        new_id = self.database.add_task(
+            "New custom task", "A custom activity.", "Other", 3, 1.0
+        )
+        self.assertEqual(int(self.database.get_all_tasks()[-1]["id"]), new_id)
+
+
+    def test_completed_task_template_ids_include_manual_sessions(self) -> None:
+        task = next(task for task in self.database.get_enabled_tasks() if task.name == "Pull-ups")
+        day = date(2026, 12, 10)
+        self.database.add_manual_session(
+            int(task.id), 7, datetime(2026, 12, 10, 12, 0)
+        )
+        self.assertIn(int(task.id), self.database.get_completed_task_template_ids(day))
+        self.assertEqual(self.database.get_completed_task_template_ids(date(2026, 12, 11)), set())
+
+    def test_reschedule_replaces_only_unfinished_reminders_and_preserves_results(self) -> None:
+        day = date(2026, 12, 10)
+        tasks = self.database.get_enabled_tasks()
+        pullups = next(task for task in tasks if task.name == "Pull-ups")
+        walk = next(task for task in tasks if task.name == "Short walk")
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 2, 60, [],
+            [
+                ScheduledTask(datetime(2026, 12, 10, 9, 0), pullups),
+                ScheduledTask(datetime(2026, 12, 10, 11, 0), walk),
+            ],
+        )
+        old = self.database.get_reminders(day)
+        pullup_reminder = next(item for item in old if item["name"] == "Pull-ups")
+        unfinished_reminder = next(item for item in old if item["name"] == "Short walk")
+        self.database.update_reminder(
+            int(pullup_reminder["id"]), "complete",
+            now=datetime(2026, 12, 10, 9, 5), result_value=9,
+        )
+
+        replaced = self.database.reschedule_day_plan(
+            day, 8 * 60, 21 * 60, 2, 45,
+            [BusyPeriod(12 * 60, 14 * 60, "New appointment")],
+            [ScheduledTask(datetime(2026, 12, 10, 15, 0), walk)],
+        )
+
+        self.assertEqual(replaced, [int(unfinished_reminder["id"])])
+        reminders = self.database.get_reminders(day)
+        completed = next(item for item in reminders if item["id"] == pullup_reminder["id"])
+        replaced_old = next(item for item in reminders if item["id"] == unfinished_reminder["id"])
+        new_pending = [item for item in reminders if item["status"] == "pending"]
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["result_value"], 9)
+        self.assertEqual(replaced_old["status"], "rescheduled")
+        self.assertEqual(len(new_pending), 1)
+        self.assertEqual(new_pending[0]["scheduled_at"], "2026-12-10T15:00:00")
+        self.assertEqual(len(self.database.get_task_result_history("Pull-ups", "reps")), 1)
+        self.assertEqual(self.database.get_daily_counts(day)["total"], 2)
+        self.assertEqual(self.database.get_plan(day)["min_gap_minutes"], 45)
+        self.assertEqual(self.database.get_busy_periods(day)[0].label, "New appointment")
+
     def test_tracked_task_results_are_saved_and_summarised(self) -> None:
         task = next(task for task in self.database.get_enabled_tasks() if task.name == "Pull-ups")
         for day, value in ((date(2026, 12, 10), 8), (date(2026, 12, 11), 11)):
@@ -200,6 +272,7 @@ class DatabaseTests(unittest.TestCase):
         migrated_task = upgraded.get_enabled_tasks()[0]
         migrated_reminder = upgraded.get_reminder(1)
         self.assertEqual(migrated_task.tracking_unit, "reps")
+        self.assertEqual(migrated_task.priority, 100)
         self.assertEqual(migrated_reminder["tracking_unit"], "reps")
         self.assertIsNone(migrated_reminder["result_value"])
         self.assertEqual(migrated_reminder["name"], "Pull-ups")
