@@ -1,6 +1,7 @@
 """Tkinter windows for daily setup, the dashboard and individual reminders."""
 from __future__ import annotations
 
+import logging
 import tkinter as tk
 from datetime import date, datetime
 from tkinter import messagebox, ttk
@@ -220,8 +221,8 @@ class DashboardWindow:
         self.on_progress = on_progress
         self.window = tk.Toplevel(root)
         self.window.title("Random Reminder")
-        self.window.geometry("760x480")
-        self.window.minsize(650, 400)
+        self.window.geometry("900x560")
+        self.window.minsize(800, 500)
         self.window.protocol("WM_DELETE_WINDOW", self.window.withdraw)
 
         outer = ttk.Frame(self.window, padding=16)
@@ -708,7 +709,7 @@ class ReminderWindow:
         self._closed = False
         self.window = tk.Toplevel(root)
         self.window.title("A task is ready")
-        self.window.geometry("390x260")
+        self.window.geometry("430x300")
         self.window.resizable(False, False)
         self.window.attributes("-topmost", True)
         self.window.protocol("WM_DELETE_WINDOW", self.close)
@@ -752,11 +753,15 @@ class CompletionEntryWindow:
     ) -> None:
         self.reminder = reminder
         self.on_save = on_save
-        self.window = tk.Toplevel(root)
+        self.window = tk.Toplevel()
+        logging.info(
+            "PARENT WINDOW DEBUG: root state=%s viewable=%s",
+            root.state(),
+            root.winfo_viewable(),
+        )
         self.window.title(f"Log {reminder['name']} — Random Reminder")
-        self.window.geometry("430x285")
+        self.window.geometry("430x340")
         self.window.resizable(False, False)
-        self.window.transient(root)
         self.window.grab_set()
         self.window.protocol("WM_DELETE_WINDOW", self.window.destroy)
 
@@ -807,6 +812,17 @@ class CompletionEntryWindow:
         apply_window_theme(self.window)
         entry.focus_set()
         self.window.lift()
+
+        logging.info(
+            "COMPLETION WINDOW DEBUG: state=%s viewable=%s geometry=%s position=(%s,%s) screen=(%s,%s)",
+            self.window.state(),
+            self.window.winfo_viewable(),
+            self.window.winfo_geometry(),
+            self.window.winfo_rootx(),
+            self.window.winfo_rooty(),
+            self.window.winfo_screenwidth(),
+            self.window.winfo_screenheight(),
+        )
 
     def _save(self) -> None:
         raw = self.value.get().strip().replace(",", ".")

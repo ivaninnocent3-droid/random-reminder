@@ -239,28 +239,27 @@ class ReminderApp:
 
     def _apply_action(self, reminder_id: int, action: str) -> None:
         if action == "complete":
+            logging.info("COMPLETE DEBUG: clicked reminder %s", reminder_id)
+
+            logging.info("COMPLETE DEBUG: reading reminder from database")
             reminder = self.database.get_reminder(reminder_id)
+            logging.info("COMPLETE DEBUG: database read finished: %s", reminder)
+
             if reminder is None or reminder.get("status") not in {"pending", "notified"}:
                 return
+
             tracking_unit = reminder.get("tracking_unit", "")
+            logging.info("COMPLETE DEBUG: tracking unit is %s", tracking_unit)
+
             if tracking_unit:
-                existing = self.completion_windows.get(reminder_id)
-                if existing is not None:
-                    try:
-                        if existing.window.winfo_exists():
-                            existing.window.lift()
-                            existing.window.focus_force()
-                            return
-                    except tk.TclError:
-                        pass
+                logging.info("COMPLETE DEBUG: creating completion window")
                 self.completion_windows[reminder_id] = CompletionEntryWindow(
                     self.root,
                     reminder,
                     on_save=lambda value: self._record_completion(reminder_id, value),
                 )
+                logging.info("COMPLETE DEBUG: completion window created")
                 return
-            self._record_completion(reminder_id, None)
-            return
 
         self.database.update_reminder(reminder_id, action)
         popup = self.popup_windows.get(reminder_id)
