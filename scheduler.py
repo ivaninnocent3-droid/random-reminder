@@ -265,9 +265,13 @@ def generate_schedule(
         return []
 
     required_gap = max(1, min_gap_minutes)
+    best_result: list[ScheduledTask] = []
+    best_spread_score = float("-inf")
 
     # Try the full requested count first, then progressively fewer tasks if needed.
     for wanted in range(len(selected_tasks), 0, -1):
+        best_result = []
+        best_spread_score = float("-inf")
         subset = selected_tasks[:wanted]
         candidates_by_index: dict[int, list[int]] = {}
         possible = True
@@ -345,6 +349,34 @@ def generate_schedule(
                     )
                     for index, minute in assigned.items()
                 ]
-                return sorted(result, key=lambda item: item.scheduled_at)
+                result.sort(key=lambda item: item.scheduled_at)
 
-    return []
+                # Measure how evenly the reminders are distributed.
+                times = [
+                    item.scheduled_at.hour * 60 + item.scheduled_at.minute
+                    for item in result
+                ]
+
+                if len(times) == 1:
+                    spread_score = 0
+                else:
+                    gaps = [
+                        times[i + 1] - times[i]
+                        for i in range(len(times) - 1)
+                    ]
+
+                    average_gap = sum(gaps) / len(gaps)
+                    variance = sum(
+                        (gap - average_gap) ** 2 for gap in gaps
+                    ) / len(gaps)
+
+                    spread_score = -variance
+
+                if spread_score > best_spread_score:
+                    best_spread_score = spread_score
+                    best_result = result
+
+        if best_result:
+            return best_result
+
+    return best_result

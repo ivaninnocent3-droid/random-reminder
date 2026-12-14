@@ -584,3 +584,201 @@ class DatabaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+    def test_add_custom_daily_reminder_without_saving_template(self):
+        day = date(2026, 12, 10)
+        now = datetime(2026, 12, 10, 8, 0)
+
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 2, 60, [], []
+        )
+
+        reminder_id = self.database.add_daily_reminder(
+            day,
+            name="Stretching",
+            description="A short stretching break.",
+            category="Mobility",
+            duration_minutes=5,
+            now=now,
+        )
+
+        reminder = self.database.get_reminder(reminder_id)
+
+        self.assertEqual(reminder["name"], "Stretching")
+        self.assertEqual(reminder["status"], "pending")
+        self.assertIsNone(reminder["template_id"])
+        self.assertGreater(
+            datetime.fromisoformat(reminder["scheduled_at"]), now
+        )
+
+        self.assertFalse(any(
+            task["name"] == "Stretching"
+            for task in self.database.get_all_tasks()
+        ))
+
+    def test_add_custom_daily_reminder_can_save_template(self):
+        day = date(2026, 12, 10)
+        now = datetime(2026, 12, 10, 8, 0)
+
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 2, 60, [], []
+        )
+
+        reminder_id = self.database.add_daily_reminder(
+            day,
+            name="Meditation",
+            description="Take a few minutes to meditate.",
+            category="Wellbeing",
+            duration_minutes=10,
+            save_as_task=True,
+            now=now,
+        )
+
+        reminder = self.database.get_reminder(reminder_id)
+
+        self.assertIsNotNone(reminder["template_id"])
+        self.assertTrue(any(
+            task["id"] == reminder["template_id"]
+            and task["name"] == "Meditation"
+            for task in self.database.get_all_tasks()
+        ))
+
+    def test_add_existing_task_as_daily_reminder(self):
+        day = date(2026, 12, 10)
+        now = datetime(2026, 12, 10, 8, 0)
+
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 2, 60, [], []
+        )
+
+        task = next(
+            task for task in self.database.get_enabled_tasks()
+            if task.name == "Pull-ups"
+        )
+
+        reminder_id = self.database.add_daily_reminder(
+            day,
+            task_template_id=int(task.id),
+            now=now,
+        )
+
+        reminder = self.database.get_reminder(reminder_id)
+
+        self.assertEqual(reminder["template_id"], task.id)
+        self.assertEqual(reminder["name"], "Pull-ups")
+        self.assertEqual(reminder["tracking_unit"], "reps")
+
+    def test_add_daily_reminder_rejects_busy_time(self):
+        day = date(2026, 12, 10)
+        now = datetime(2026, 12, 10, 8, 0)
+
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 2, 60,
+            [BusyPeriod(12 * 60, 13 * 60, "Appointment")],
+            [],
+        )
+
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            self.database.add_daily_reminder(
+                day,
+                name="Stretching",
+                description="Stretch.",
+                category="Mobility",
+                duration_minutes=5,
+                scheduled_at=datetime(2026, 12, 10, 12, 15),
+                now=now,
+            )
+
+    def test_edit_daily_reminder_preserves_id_and_updates_details(self):
+        day = date(2026, 12, 10)
+        now = datetime(2026, 12, 10, 8, 0)
+
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 2, 60, [], []
+        )
+
+        reminder_id = self.database.add_daily_reminder(
+            day,
+            name="Stretching",
+            description="Old description.",
+            category="Mobility",
+            duration_minutes=5,
+            scheduled_at=datetime(2026, 12, 10, 10, 0),
+            now=now,
+        )
+
+        self.database.edit_daily_reminder(
+            reminder_id,
+            name="Longer stretching",
+            description="Updated description.",
+            category="Mobility",
+            duration_minutes=10,
+            scheduled_at=datetime(2026, 12, 10, 11, 0),
+            now=now,
+        )
+
+        reminder = self.database.get_reminder(reminder_id)
+
+        self.assertEqual(reminder["id"], reminder_id)
+        self.assertEqual(reminder["name"], "Longer stretching")
+        self.assertEqual(reminder["description"], "Updated description.")
+        self.assertEqual(reminder["scheduled_at"], "2026-12-10T11:00:00")
+
+    def test_restore_skipped_reminder_finds_valid_time(self):
+        day = date(2026, 12, 10)
+        now = datetime(2026, 12, 10, 8, 0)
+
+        task = next(
+            task for task in self.database.get_enabled_tasks()
+            if task.name == "Pull-ups"
+        )
+
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 1, 60, [],
+            [ScheduledTask(datetime(2026, 12, 10, 10, 0), task)],
+        )
+
+        reminder_id = int(self.database.get_reminders(day)[0]["id"])
+        self.database.update_reminder(reminder_id, "skip", now)
+
+        restored_at = self.database.restore_skipped_reminder(
+            reminder_id, now
+        )
+
+        reminder = self.database.get_reminder(reminder_id)
+
+        self.assertEqual(reminder["status"], "pending")
+        self.assertEqual(
+            datetime.fromisoformat(reminder["scheduled_at"]),
+            restored_at,
+        )
+        self.assertGreater(restored_at, now)
+
+    def test_restore_skipped_reminder_rejects_when_no_time_available(self):
+        day = date(2026, 12, 10)
+        now = datetime(2026, 12, 10, 8, 0)
+
+        task = next(
+            task for task in self.database.get_enabled_tasks()
+            if task.name == "Pull-ups"
+        )
+
+        self.database.save_day_plan(
+            day, 8 * 60, 22 * 60, 1, 60, [],
+            [ScheduledTask(datetime(2026, 12, 10, 10, 0), task)],
+        )
+
+        reminder_id = int(self.database.get_reminders(day)[0]["id"])
+        self.database.update_reminder(reminder_id, "skip", now)
+
+        self.database.reschedule_day_plan(
+            day, 8 * 60, 10 * 60, 1, 60, [],
+            [ScheduledTask(datetime(2026, 12, 10, 9, 0), task)],
+        )
+
+        with self.assertRaisesRegex(ValueError, "no suitable time"):
+            self.database.restore_skipped_reminder(
+                reminder_id, now
+            )

@@ -206,6 +206,390 @@ class AvailabilityWindow:
         self.window.destroy()
 
 
+class DailyReminderEditor:
+    """Dialog for adding or editing an individual reminder."""
+
+    CUSTOM_TASK = "Custom reminder"
+
+    def __init__(
+        self,
+        parent: tk.Toplevel,
+        database: Database,
+        on_saved: Callable[[], None],
+        reminder: dict | None = None,
+    ) -> None:
+        self.database = database
+        self.on_saved = on_saved
+        self.reminder = reminder
+        self.is_editing = reminder is not None
+        self.today = date.today()
+
+        self.tasks = database.get_enabled_tasks()
+        self.tasks_by_label = {
+            f"{task.name} ({task.category})": task
+            for task in self.tasks
+        }
+
+        self.window = tk.Toplevel(parent)
+        self.window.title(
+            "Edit reminder" if self.is_editing else "Add reminder"
+        )
+        self.window.geometry("540x590")
+        self.window.minsize(500, 540)
+        self.window.transient(parent)
+        self.window.protocol("WM_DELETE_WINDOW", self.window.destroy)
+
+        self.task_choice = tk.StringVar(value=self.CUSTOM_TASK)
+        self.name = tk.StringVar()
+        self.category = tk.StringVar()
+        self.duration = tk.StringVar(value="5")
+        self.tracking_unit = tk.StringVar()
+        self.recovery_group = tk.StringVar()
+        self.recovery_hours = tk.StringVar(value="0")
+        self.time_mode = tk.StringVar()
+        self.specific_time = tk.StringVar()
+        self.save_as_task = tk.BooleanVar(value=False)
+
+        self._build()
+
+        if reminder is not None:
+            self._populate_from_reminder(reminder)
+
+        self._update_time_controls()
+        apply_window_theme(self.window)
+        self.window.grab_set()
+        self.window.focus_force()
+
+    def _build(self) -> None:
+        outer = ttk.Frame(self.window, padding=18)
+        outer.pack(fill="both", expand=True)
+
+        heading = "Edit today's reminder" if self.is_editing else "Add to today's reminders"
+        ttk.Label(
+            outer,
+            text=heading,
+            style="Title.TLabel",
+        ).pack(anchor="w")
+
+        ttk.Label(
+            outer,
+            text=(
+                "Choose an existing task or create a one-off reminder. "
+                "Your existing schedule and recovery rules will still be respected."
+            ),
+            wraplength=490,
+        ).pack(anchor="w", pady=(5, 14))
+
+        task_frame = ttk.LabelFrame(
+            outer,
+            text="Reminder",
+            padding=10,
+        )
+        task_frame.pack(fill="x", pady=(0, 10))
+
+        ttk.Label(task_frame, text="Task").pack(anchor="w")
+
+        choices = [self.CUSTOM_TASK, *self.tasks_by_label.keys()]
+        self.task_box = ttk.Combobox(
+            task_frame,
+            textvariable=self.task_choice,
+            values=choices,
+            state="readonly",
+        )
+        self.task_box.pack(fill="x", pady=(3, 10))
+        self.task_box.bind(
+            "<<ComboboxSelected>>",
+            self._task_selected,
+        )
+
+        ttk.Label(task_frame, text="Name").pack(anchor="w")
+        ttk.Entry(
+            task_frame,
+            textvariable=self.name,
+        ).pack(fill="x", pady=(3, 8))
+
+        ttk.Label(task_frame, text="Description").pack(anchor="w")
+        self.description = tk.Text(
+            task_frame,
+            height=3,
+            wrap="word",
+            font=("Segoe UI", 9),
+        )
+        self.description.pack(fill="x", pady=(3, 8))
+
+        details = ttk.Frame(task_frame)
+        details.pack(fill="x")
+
+        ttk.Label(details, text="Category").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(details, text="Duration (minutes)").grid(
+            row=0, column=1, sticky="w", padx=(12, 0)
+        )
+
+        ttk.Entry(
+            details,
+            textvariable=self.category,
+            width=20,
+        ).grid(row=1, column=0, sticky="ew", pady=(3, 0))
+
+        ttk.Entry(
+            details,
+            textvariable=self.duration,
+            width=12,
+        ).grid(row=1, column=1, sticky="ew", padx=(12, 0), pady=(3, 0))
+
+        details.columnconfigure(0, weight=2)
+        details.columnconfigure(1, weight=1)
+
+        recovery_frame = ttk.LabelFrame(
+            outer,
+            text="Optional tracking and recovery settings",
+            padding=10,
+        )
+        recovery_frame.pack(fill="x", pady=(0, 10))
+
+        recovery_row = ttk.Frame(recovery_frame)
+        recovery_row.pack(fill="x")
+
+        ttk.Label(recovery_row, text="Tracking unit").grid(
+            row=0, column=0, sticky="w"
+        )
+        ttk.Label(recovery_row, text="Recovery group").grid(
+            row=0, column=1, sticky="w", padx=(10, 0)
+        )
+        ttk.Label(recovery_row, text="Recovery hours").grid(
+            row=0, column=2, sticky="w", padx=(10, 0)
+        )
+
+        ttk.Entry(
+            recovery_row,
+            textvariable=self.tracking_unit,
+            width=13,
+        ).grid(row=1, column=0, sticky="ew", pady=(3, 0))
+
+        ttk.Entry(
+            recovery_row,
+            textvariable=self.recovery_group,
+            width=15,
+        ).grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=(3, 0))
+
+        ttk.Entry(
+            recovery_row,
+            textvariable=self.recovery_hours,
+            width=9,
+        ).grid(row=1, column=2, sticky="ew", padx=(10, 0), pady=(3, 0))
+
+        time_frame = ttk.LabelFrame(
+            outer,
+            text="When should it happen?",
+            padding=10,
+        )
+        time_frame.pack(fill="x", pady=(0, 10))
+
+        if self.is_editing:
+            time_options = [
+                "Keep current time",
+                "Choose a specific time",
+            ]
+            default_time_mode = "Keep current time"
+        else:
+            time_options = [
+                "Choose a random suitable time",
+                "Choose a specific time",
+            ]
+            default_time_mode = "Choose a random suitable time"
+
+        self.time_mode.set(default_time_mode)
+
+        for option in time_options:
+            ttk.Radiobutton(
+                time_frame,
+                text=option,
+                variable=self.time_mode,
+                value=option,
+                command=self._update_time_controls,
+            ).pack(anchor="w", pady=2)
+
+        time_entry_row = ttk.Frame(time_frame)
+        time_entry_row.pack(fill="x", pady=(5, 0))
+
+        ttk.Label(
+            time_entry_row,
+            text="Time (24-hour HH:MM)",
+        ).pack(side="left")
+
+        self.time_entry = ttk.Entry(
+            time_entry_row,
+            textvariable=self.specific_time,
+            width=10,
+        )
+        self.time_entry.pack(side="left", padx=(10, 0))
+
+        if not self.is_editing:
+            ttk.Checkbutton(
+                outer,
+                text="Also save this custom reminder to Manage Tasks",
+                variable=self.save_as_task,
+            ).pack(anchor="w", pady=(0, 8))
+
+        buttons = ttk.Frame(outer)
+        buttons.pack(fill="x", side="bottom", pady=(10, 0))
+
+        ttk.Button(
+            buttons,
+            text="Cancel",
+            command=self.window.destroy,
+        ).pack(side="right")
+
+        ttk.Button(
+            buttons,
+            text="Save reminder",
+            style="Accent.TButton",
+            command=self._save,
+        ).pack(side="right", padx=(0, 8))
+
+    def _populate_from_reminder(self, reminder: dict) -> None:
+        """Fill the dialog with the reminder's existing values."""
+        self.name.set(reminder["name"])
+        self.category.set(reminder["category"])
+        self.duration.set(str(reminder["duration_minutes"]))
+        self.tracking_unit.set(reminder.get("tracking_unit", ""))
+        self.recovery_group.set(reminder.get("recovery_group", ""))
+        self.recovery_hours.set(
+            str(reminder.get("recovery_hours") or 0)
+        )
+
+        self.description.insert(
+            "1.0",
+            reminder.get("description", ""),
+        )
+
+        template_id = reminder.get("template_id")
+
+        matching_label = next(
+            (
+                label
+                for label, task in self.tasks_by_label.items()
+                if task.id == template_id
+            ),
+            None,
+        )
+
+        if matching_label:
+            self.task_choice.set(matching_label)
+        else:
+            self.task_choice.set(self.CUSTOM_TASK)
+
+        scheduled = datetime.fromisoformat(reminder["scheduled_at"])
+        self.specific_time.set(scheduled.strftime("%H:%M"))
+
+    def _task_selected(self, _event=None) -> None:
+        """Populate the fields when an existing task is selected."""
+        task = self.tasks_by_label.get(self.task_choice.get())
+
+        if task is None:
+            return
+
+        self.name.set(task.name)
+        self.category.set(task.category)
+        self.duration.set(str(task.duration_minutes))
+        self.tracking_unit.set(task.tracking_unit)
+        self.recovery_group.set(task.recovery_group)
+        self.recovery_hours.set(str(task.recovery_hours))
+
+        self.description.delete("1.0", tk.END)
+        self.description.insert("1.0", task.description)
+
+    def _update_time_controls(self) -> None:
+        specific = self.time_mode.get() == "Choose a specific time"
+
+        self.time_entry.configure(
+            state="normal" if specific else "disabled"
+        )
+
+    def _save(self) -> None:
+        selected_task = self.tasks_by_label.get(
+            self.task_choice.get()
+        )
+
+        scheduled_at = None
+
+        if self.time_mode.get() == "Choose a specific time":
+            try:
+                minute = parse_time(self.specific_time.get())
+                scheduled_at = datetime.combine(
+                    self.today,
+                    datetime.min.time(),
+                ).replace(
+                    hour=minute // 60,
+                    minute=minute % 60,
+                )
+            except ValueError as exc:
+                messagebox.showerror(
+                    "Check the time",
+                    str(exc),
+                    parent=self.window,
+                )
+                return
+
+        try:
+            duration = int(self.duration.get())
+            recovery_hours = float(self.recovery_hours.get())
+
+            if selected_task is not None:
+                fields = {
+                    "task_template_id": int(selected_task.id),
+                }
+            else:
+                fields = {
+                    "name": self.name.get(),
+                    "description": self.description.get("1.0", "end-1c"),
+                    "category": self.category.get(),
+                    "duration_minutes": duration,
+                    "tracking_unit": self.tracking_unit.get(),
+                    "recovery_group": self.recovery_group.get(),
+                    "recovery_hours": recovery_hours,
+                }
+
+            if self.is_editing:
+                self.database.edit_daily_reminder(
+                    int(self.reminder["id"]),
+                    **fields,
+                    scheduled_at=scheduled_at,
+                )
+            else:
+                self.database.add_daily_reminder(
+                    self.today,
+                    **fields,
+                    save_as_task=(
+                        self.save_as_task.get()
+                        and selected_task is None
+                    ),
+                    scheduled_at=scheduled_at,
+                )
+
+        except (ValueError, KeyError, TypeError) as exc:
+            messagebox.showerror(
+                "Couldn't save reminder",
+                str(exc),
+                parent=self.window,
+            )
+            return
+
+        except Exception as exc:
+            messagebox.showerror(
+                "Couldn't save reminder",
+                f"An unexpected error occurred:\n\n{exc}",
+                parent=self.window,
+            )
+            return
+
+        self.window.destroy()
+        self.on_saved()
+
+
+
 class DashboardWindow:
     def __init__(
         self,
@@ -219,45 +603,115 @@ class DashboardWindow:
         self.on_action = on_action
         self.on_plan = on_plan
         self.on_progress = on_progress
+
         self.window = tk.Toplevel(root)
         self.window.title("Random Reminder")
-        self.window.geometry("900x560")
-        self.window.minsize(800, 500)
+        self.window.geometry("1050x700")
+        self.window.minsize(950, 650)
         self.window.protocol("WM_DELETE_WINDOW", self.window.withdraw)
 
         outer = ttk.Frame(self.window, padding=16)
         outer.pack(fill="both", expand=True)
+
         top = ttk.Frame(outer)
         top.pack(fill="x")
+
         title_area = ttk.Frame(top)
         title_area.pack(side="left", fill="x", expand=True)
-        ttk.Label(title_area, text="Today's reminders", style="Title.TLabel").pack(anchor="w")
+
+        ttk.Label(
+            title_area,
+            text="Today's reminders",
+            style="Title.TLabel",
+        ).pack(anchor="w")
+
         self.summary = ttk.Label(title_area, text="")
         self.summary.pack(anchor="w", pady=(3, 0))
-        ttk.Button(top, text="Update availability", style="Accent.TButton", command=self.on_plan).pack(side="right", padx=(8, 0))
-        ttk.Button(top, text="Progress & history", command=self.on_progress).pack(side="right", padx=(8, 0))
-        ttk.Button(top, text="Refresh", command=self.refresh).pack(side="right")
+
+        ttk.Button(
+            top,
+            text="Update availability",
+            style="Accent.TButton",
+            command=self.on_plan,
+        ).pack(side="right", padx=(8, 0))
+
+        ttk.Button(
+            top,
+            text="Progress & history",
+            command=self.on_progress,
+        ).pack(side="right", padx=(8, 0))
+
+        ttk.Button(
+            top,
+            text="Refresh",
+            command=self.refresh,
+        ).pack(side="right")
 
         table_frame = ttk.Frame(outer)
         table_frame.pack(fill="both", expand=True, pady=14)
+
         columns = ("time", "task", "category", "status")
-        self.table = ttk.Treeview(table_frame, columns=columns, show="headings", selectmode="browse")
+
+        self.table = ttk.Treeview(
+            table_frame,
+            columns=columns,
+            show="headings",
+            selectmode="browse",
+        )
+
         self.table.heading("time", text="Time")
         self.table.heading("task", text="Task")
         self.table.heading("category", text="Category")
         self.table.heading("status", text="Status")
+
         self.table.column("time", width=75, anchor="center")
         self.table.column("task", width=280)
         self.table.column("category", width=130)
         self.table.column("status", width=120, anchor="center")
-        self.table.pack(side="left", fill="both", expand=True)
-        scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
-        scroll.pack(side="right", fill="y")
-        self.table.configure(yscrollcommand=scroll.set)
-        self.table.bind("<Double-1>", lambda _event: self._action("complete"))
 
+        self.table.pack(side="left", fill="both", expand=True)
+
+        scroll = ttk.Scrollbar(
+            table_frame,
+            orient="vertical",
+            command=self.table.yview,
+        )
+        scroll.pack(side="right", fill="y")
+
+        self.table.configure(yscrollcommand=scroll.set)
+
+        self.table.bind(
+            "<Double-1>",
+            lambda _event: self._action("complete"),
+        )
+
+        # Reminder management buttons.
+        management = ttk.Frame(outer)
+        management.pack(fill="x", pady=(0, 8))
+
+        ttk.Button(
+            management,
+            text="Add reminder +",
+            style="Accent.TButton",
+            command=self._add_reminder,
+        ).pack(side="left")
+
+        ttk.Button(
+            management,
+            text="Edit selected",
+            command=self._edit_selected,
+        ).pack(side="left", padx=(8, 0))
+
+        ttk.Button(
+            management,
+            text="Unskip selected",
+            command=self._unskip_selected,
+        ).pack(side="left", padx=(8, 0))
+
+        # Existing reminder actions.
         actions = ttk.Frame(outer)
         actions.pack(fill="x")
+
         ttk.Button(
             actions,
             text="Complete",
@@ -288,7 +742,12 @@ class DashboardWindow:
             text="Move later ↓",
             command=lambda: self._move_selected(1),
         ).pack(side="left")
-        ttk.Label(actions, text="Closing this window keeps the app running in the system tray.", style="Muted.TLabel").pack(side="right")
+
+        ttk.Label(
+            actions,
+            text="Closing this window keeps the app running in the system tray.",
+            style="Muted.TLabel",
+        ).pack(side="right")
 
         apply_window_theme(self.window)
         self.refresh()
@@ -297,13 +756,18 @@ class DashboardWindow:
     def refresh(self) -> None:
         today = date.today()
         plan = self.database.get_plan(today)
+
         reminders = [
-            item for item in self.database.get_reminders(today)
+            item
+            for item in self.database.get_reminders(today)
             if item["status"] != "rescheduled"
         ]
+
         counts = self.database.get_daily_counts(today)
+
         for item in self.table.get_children():
             self.table.delete(item)
+
         status_names = {
             "pending": "Scheduled",
             "notified": "Due now",
@@ -312,20 +776,144 @@ class DashboardWindow:
             "missed": "Missed",
             "rescheduled": "Replaced",
         }
+
         for reminder in reminders:
-            scheduled = datetime.fromisoformat(reminder["scheduled_at"])
+            scheduled = datetime.fromisoformat(
+                reminder["scheduled_at"]
+            )
+
             self.table.insert(
                 "",
                 "end",
                 iid=str(reminder["id"]),
-                values=(scheduled.strftime("%H:%M"), reminder["name"], reminder["category"].title(), status_names.get(reminder["status"], reminder["status"])),
+                values=(
+                    scheduled.strftime("%H:%M"),
+                    reminder["name"],
+                    reminder["category"].title(),
+                    status_names.get(
+                        reminder["status"],
+                        reminder["status"],
+                    ),
+                ),
             )
+
         if plan:
-            window_text = f"Available {format_time(plan['day_start'])}–{format_time(plan['day_end'])}"
+            window_text = (
+                f"Available {format_time(plan['day_start'])}"
+                f"–{format_time(plan['day_end'])}"
+            )
         else:
             window_text = "No schedule has been created for today yet."
+
         self.summary.configure(
-            text=f"{window_text}   •   {counts['completed']}/{counts['total']} completed   •   {counts['skipped']} skipped"
+            text=(
+                f"{window_text}   •   "
+                f"{counts['completed']}/{counts['total']} completed   •   "
+                f"{counts['skipped']} skipped"
+            )
+        )
+
+    def _selected_reminder(self) -> dict | None:
+        selection = self.table.selection()
+
+        if not selection:
+            messagebox.showinfo(
+                "Select a reminder",
+                "Select a reminder from today's list first.",
+                parent=self.window,
+            )
+            return None
+
+        reminder_id = int(selection[0])
+        reminder = self.database.get_reminder(reminder_id)
+
+        if reminder is None:
+            messagebox.showwarning(
+                "Reminder not found",
+                "That reminder no longer exists. Refresh the dashboard.",
+                parent=self.window,
+            )
+            self.refresh()
+            return None
+
+        return reminder
+
+    def _add_reminder(self) -> None:
+        if self.database.get_plan(date.today()) is None:
+            messagebox.showwarning(
+                "No daily schedule",
+                "Create today's schedule before adding individual reminders.",
+                parent=self.window,
+            )
+            return
+
+        DailyReminderEditor(
+            self.window,
+            self.database,
+            on_saved=self.refresh,
+        )
+
+    def _edit_selected(self) -> None:
+        reminder = self._selected_reminder()
+
+        if reminder is None:
+            return
+
+        if reminder["status"] not in {"pending", "notified", "skipped"}:
+            messagebox.showinfo(
+                "Cannot edit reminder",
+                "Only scheduled, due or skipped reminders can be edited.",
+                parent=self.window,
+            )
+            return
+
+        DailyReminderEditor(
+            self.window,
+            self.database,
+            on_saved=self.refresh,
+            reminder=reminder,
+        )
+
+    def _unskip_selected(self) -> None:
+        reminder = self._selected_reminder()
+
+        if reminder is None:
+            return
+
+        if reminder["status"] != "skipped":
+            messagebox.showinfo(
+                "Reminder isn't skipped",
+                "Select a reminder whose status is Skipped.",
+                parent=self.window,
+            )
+            return
+
+        try:
+            restored_at = self.database.restore_skipped_reminder(
+                int(reminder["id"])
+            )
+        except (ValueError, KeyError) as exc:
+            messagebox.showwarning(
+                "Couldn't restore reminder",
+                str(exc),
+                parent=self.window,
+            )
+            return
+
+        self.refresh()
+
+        item_id = str(reminder["id"])
+
+        if self.table.exists(item_id):
+            self.table.selection_set(item_id)
+            self.table.focus(item_id)
+            self.table.see(item_id)
+
+        messagebox.showinfo(
+            "Reminder restored",
+            f"{reminder['name']} has been restored for "
+            f"{restored_at.strftime('%H:%M')}.",
+            parent=self.window,
         )
 
     def _move_selected(self, direction: int) -> None:
@@ -364,8 +952,8 @@ class DashboardWindow:
 
         self.refresh()
 
-        # Keep the same reminder selected after the table is reordered.
         item_id = str(reminder_id)
+
         if self.table.exists(item_id):
             self.table.selection_set(item_id)
             self.table.focus(item_id)
@@ -373,9 +961,15 @@ class DashboardWindow:
 
     def _action(self, action: str) -> None:
         selection = self.table.selection()
+
         if not selection:
-            messagebox.showinfo("Select a reminder", "Select a reminder first.", parent=self.window)
+            messagebox.showinfo(
+                "Select a reminder",
+                "Select a reminder first.",
+                parent=self.window,
+            )
             return
+
         reminder_id = int(selection[0])
         self.on_action(reminder_id, action)
         self.refresh()

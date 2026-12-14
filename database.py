@@ -1,6 +1,7 @@
 """SQLite persistence for daily plans, task templates and reminders."""
 from __future__ import annotations
 
+import random
 import math
 import sqlite3
 from contextlib import contextmanager
@@ -612,6 +613,446 @@ class Database:
                 (self._date_text(plan_date),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+
+    @staticmethod
+    def _reminder_task_fields(
+        connection: sqlite3.Connection,
+        task_template_id: int | None,
+        name: str,
+        description: str,
+        category: str,
+        duration_minutes: int,
+        tracking_unit: str,
+        recovery_group: str,
+        recovery_hours: float,
+        save_as_task: bool = False,
+    ) -> tuple:
+        """Resolve an existing template or validate a custom reminder."""
+        if task_template_id is not None:
+            row = connection.execute(
+                """SELECT id, name, description, category, duration_minutes,
+                          tracking_unit, recovery_group, recovery_hours
+                   FROM task_templates
+                   WHERE id=? AND enabled=1""",
+                (int(task_template_id),),
+            ).fetchone()
+            if row is None:
+                raise ValueError("The selected task is no longer available.")
+
+            return (
+                int(row["id"]), row["name"], row["description"],
+                row["category"], int(row["duration_minutes"]),
+                row["tracking_unit"], row["recovery_group"],
+                float(row["recovery_hours"]),
+            )
+
+        fields = Database._validate_task_fields(
+            name, description, category, duration_minutes, 1.0,
+            tracking_unit, recovery_group, recovery_hours,
+        )
+
+        (
+            clean_name, clean_description, clean_category, duration,
+            _weight, clean_tracking, clean_group, recovery,
+        ) = fields
+
+        template_id = None
+
+        if save_as_task:
+            cursor = connection.execute(
+                """INSERT INTO task_templates
+                   (name, description, category, duration_minutes, weight,
+                    tracking_unit, recovery_group, recovery_hours, priority, enabled)
+                   VALUES (?, ?, ?, ?, 1.0, ?, ?, ?,
+                           (SELECT COALESCE(MAX(priority), 0) + 100
+                            FROM task_templates), 1)""",
+                (
+                    clean_name, clean_description, clean_category,
+                    duration, clean_tracking, clean_group, recovery,
+                ),
+            )
+            template_id = int(cursor.lastrowid)
+
+        return (
+            template_id, clean_name, clean_description, clean_category,
+            duration, clean_tracking, clean_group, recovery,
+        )
+
+    @staticmethod
+    def _reminder_slot_is_valid(
+        connection: sqlite3.Connection,
+        plan_date: date,
+        plan: sqlite3.Row,
+        fields: tuple,
+        scheduled_at: datetime,
+        now: datetime,
+        exclude_reminder_id: int | None = None,
+    ) -> bool:
+        """Check a proposed time against all daily and recovery constraints."""
+        if scheduled_at.date() != plan_date or scheduled_at <= now:
+            return False
+
+        (
+            _template_id, name, _description, _category,
+            duration, _tracking, recovery_group, recovery_hours,
+        ) = fields
+
+        start = scheduled_at.hour * 60 + scheduled_at.minute
+        end = start + duration
+
+        if start < int(plan["day_start"]) or end > int(plan["day_end"]):
+            return False
+
+        busy_rows = connection.execute(
+            """SELECT start_minute, end_minute FROM busy_periods
+               WHERE plan_date=?""",
+            (plan_date.isoformat(),),
+        ).fetchall()
+
+        if any(
+            start < int(row["end_minute"])
+            and end > int(row["start_minute"])
+            for row in busy_rows
+        ):
+            return False
+
+        existing_rows = connection.execute(
+            """SELECT id, scheduled_at, duration_minutes,
+                      recovery_group, recovery_hours
+               FROM reminders
+               WHERE plan_date=? AND status IN ('pending', 'notified')""",
+            (plan_date.isoformat(),),
+        ).fetchall()
+
+        minimum_gap = int(plan["min_gap_minutes"])
+
+        for row in existing_rows:
+            if exclude_reminder_id is not None and int(row["id"]) == exclude_reminder_id:
+                continue
+
+            other_at = datetime.fromisoformat(row["scheduled_at"])
+            other_start = other_at.hour * 60 + other_at.minute
+            other_end = other_start + max(1, int(row["duration_minutes"]))
+
+            if abs(start - other_start) < minimum_gap:
+                return False
+
+            if start < other_end and end > other_start:
+                return False
+
+            other_group = str(row["recovery_group"] or "").strip().casefold()
+            if (
+                recovery_group
+                and recovery_group.strip().casefold() == other_group
+            ):
+                required_hours = max(
+                    float(recovery_hours or 0),
+                    float(row["recovery_hours"] or 0),
+                )
+                if abs((scheduled_at - other_at).total_seconds()) < required_hours * 3600:
+                    return False
+
+        if recovery_group and recovery_hours > 0:
+            since = (now - timedelta(hours=168)).isoformat(timespec="seconds")
+            completed_rows = connection.execute(
+                """SELECT recovery_group, recovery_hours, completed_at
+                   FROM reminders
+                   WHERE status='completed'
+                     AND completed_at>=? AND recovery_group<>''
+                   UNION ALL
+                   SELECT recovery_group, recovery_hours, completed_at
+                   FROM activity_sessions
+                   WHERE reminder_id IS NULL
+                     AND completed_at>=? AND recovery_group<>''""",
+                (since, since),
+            ).fetchall()
+
+            group = recovery_group.strip().casefold()
+
+            for session in completed_rows:
+                if str(session["recovery_group"]).strip().casefold() != group:
+                    continue
+
+                completed_at = datetime.fromisoformat(session["completed_at"])
+                if completed_at > scheduled_at:
+                    continue
+
+                required_hours = max(
+                    float(recovery_hours),
+                    float(session["recovery_hours"] or 0),
+                )
+
+                if scheduled_at - completed_at < timedelta(hours=required_hours):
+                    return False
+
+        return True
+
+    @staticmethod
+    def _valid_reminder_times(
+        connection: sqlite3.Connection,
+        plan_date: date,
+        plan: sqlite3.Row,
+        fields: tuple,
+        now: datetime,
+        exclude_reminder_id: int | None = None,
+    ) -> list[datetime]:
+        """Return valid future times in five-minute increments."""
+        duration = int(fields[4])
+        first_minute = max(
+            int(plan["day_start"]),
+            now.hour * 60 + now.minute + (1 if now.second or now.microsecond else 0)
+            if now.date() == plan_date else int(plan["day_start"]),
+        )
+        first_minute = ((first_minute + 4) // 5) * 5
+
+        latest_minute = int(plan["day_end"]) - duration
+        candidates = []
+
+        for minute in range(first_minute, latest_minute + 1, 5):
+            candidate = datetime.combine(
+                plan_date, datetime.min.time()
+            ).replace(hour=minute // 60, minute=minute % 60)
+
+            if Database._reminder_slot_is_valid(
+                connection, plan_date, plan, fields, candidate,
+                now, exclude_reminder_id,
+            ):
+                candidates.append(candidate)
+
+        return candidates
+
+
+    def add_daily_reminder(
+        self,
+        plan_date: date,
+        *,
+        task_template_id: int | None = None,
+        name: str = "",
+        description: str = "",
+        category: str = "",
+        duration_minutes: int = 5,
+        tracking_unit: str = "",
+        recovery_group: str = "",
+        recovery_hours: float = 0.0,
+        save_as_task: bool = False,
+        scheduled_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Add a one-off reminder, optionally saving a custom task template."""
+        now = now or datetime.now()
+        date_text = self._date_text(plan_date)
+
+        if now.date() != plan_date:
+            raise ValueError("You can only add reminders to today's schedule.")
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+
+            plan = connection.execute(
+                "SELECT * FROM daily_plans WHERE plan_date=?",
+                (date_text,),
+            ).fetchone()
+
+            if plan is None:
+                raise ValueError("Create today's schedule before adding reminders.")
+
+            fields = self._reminder_task_fields(
+                connection, task_template_id, name, description, category,
+                duration_minutes, tracking_unit, recovery_group,
+                recovery_hours, save_as_task,
+            )
+
+            if scheduled_at is None:
+                candidates = self._valid_reminder_times(
+                    connection, plan_date, plan, fields, now,
+                )
+                if not candidates:
+                    raise ValueError("There is no suitable time available today.")
+                scheduled_at = random.choice(candidates)
+            elif not self._reminder_slot_is_valid(
+                connection, plan_date, plan, fields, scheduled_at, now,
+            ):
+                raise ValueError(
+                    "That time is unavailable. Check your schedule, busy periods "
+                    "and recovery requirements."
+                )
+
+            template_id, task_name, task_description, task_category, duration, tracking, group, recovery = fields
+
+            cursor = connection.execute(
+                """INSERT INTO reminders
+                   (plan_date, scheduled_at, template_id, name, description,
+                    category, duration_minutes, tracking_unit, recovery_group,
+                    recovery_hours, status, snoozed_count, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)""",
+                (
+                    date_text,
+                    scheduled_at.isoformat(timespec="seconds"),
+                    template_id,
+                    task_name,
+                    task_description,
+                    task_category,
+                    duration,
+                    tracking,
+                    group,
+                    recovery,
+                    now.isoformat(timespec="seconds"),
+                ),
+            )
+
+            return int(cursor.lastrowid)
+
+    def edit_daily_reminder(
+        self,
+        reminder_id: int,
+        *,
+        task_template_id: int | None = None,
+        name: str = "",
+        description: str = "",
+        category: str = "",
+        duration_minutes: int = 5,
+        tracking_unit: str = "",
+        recovery_group: str = "",
+        recovery_hours: float = 0.0,
+        scheduled_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> None:
+        """Edit an unfinished reminder without changing its identity or history."""
+        now = now or datetime.now()
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+
+            reminder = connection.execute(
+                "SELECT * FROM reminders WHERE id=?",
+                (int(reminder_id),),
+            ).fetchone()
+
+            if reminder is None:
+                raise KeyError(f"Reminder {reminder_id} does not exist.")
+
+            if reminder["status"] not in ("pending", "notified", "skipped"):
+                raise ValueError("Only unfinished or skipped reminders can be edited.")
+
+            plan_date = date.fromisoformat(reminder["plan_date"])
+
+            if plan_date != now.date():
+                raise ValueError("Only today's reminders can be edited.")
+
+            plan = connection.execute(
+                "SELECT * FROM daily_plans WHERE plan_date=?",
+                (reminder["plan_date"],),
+            ).fetchone()
+
+            if plan is None:
+                raise ValueError("There is no schedule for this reminder.")
+
+            fields = self._reminder_task_fields(
+                connection, task_template_id, name, description, category,
+                duration_minutes, tracking_unit, recovery_group,
+                recovery_hours,
+            )
+
+            if scheduled_at is None:
+                scheduled_at = datetime.fromisoformat(reminder["scheduled_at"])
+
+            if reminder["status"] != "skipped" and not self._reminder_slot_is_valid(
+                connection, plan_date, plan, fields, scheduled_at, now,
+                exclude_reminder_id=int(reminder_id),
+            ):
+                raise ValueError(
+                    "That time is unavailable. Check your schedule, busy periods "
+                    "and recovery requirements."
+                )
+
+            template_id, task_name, task_description, task_category, duration, tracking, group, recovery = fields
+
+            connection.execute(
+                """UPDATE reminders
+                   SET scheduled_at=?, template_id=?, name=?, description=?,
+                       category=?, duration_minutes=?, tracking_unit=?,
+                       recovery_group=?, recovery_hours=?
+                   WHERE id=?""",
+                (
+                    scheduled_at.isoformat(timespec="seconds"),
+                    template_id,
+                    task_name,
+                    task_description,
+                    task_category,
+                    duration,
+                    tracking,
+                    group,
+                    recovery,
+                    int(reminder_id),
+                ),
+            )
+
+    def restore_skipped_reminder(
+        self,
+        reminder_id: int,
+        now: datetime | None = None,
+    ) -> datetime:
+        """Restore a skipped reminder at a randomly selected valid future time."""
+        now = now or datetime.now()
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+
+            reminder = connection.execute(
+                "SELECT * FROM reminders WHERE id=? AND status='skipped'",
+                (int(reminder_id),),
+            ).fetchone()
+
+            if reminder is None:
+                raise ValueError("That reminder is not skipped or no longer exists.")
+
+            plan_date = date.fromisoformat(reminder["plan_date"])
+
+            if plan_date != now.date():
+                raise ValueError("Only today's skipped reminders can be restored.")
+
+            plan = connection.execute(
+                "SELECT * FROM daily_plans WHERE plan_date=?",
+                (reminder["plan_date"],),
+            ).fetchone()
+
+            if plan is None:
+                raise ValueError("There is no schedule for this reminder.")
+
+            fields = (
+                reminder["template_id"],
+                reminder["name"],
+                reminder["description"],
+                reminder["category"],
+                int(reminder["duration_minutes"]),
+                reminder["tracking_unit"],
+                reminder["recovery_group"],
+                float(reminder["recovery_hours"]),
+            )
+
+            candidates = self._valid_reminder_times(
+                connection, plan_date, plan, fields, now,
+                exclude_reminder_id=int(reminder_id),
+            )
+
+            if not candidates:
+                raise ValueError("There is no suitable time available to restore this reminder.")
+
+            scheduled_at = random.choice(candidates)
+
+            connection.execute(
+                """UPDATE reminders
+                   SET status='pending', scheduled_at=?
+                   WHERE id=? AND status='skipped'""",
+                (
+                    scheduled_at.isoformat(timespec="seconds"),
+                    int(reminder_id),
+                ),
+            )
+
+            return scheduled_at
+
 
     def move_daily_reminder(
         self,
