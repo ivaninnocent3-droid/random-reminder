@@ -257,9 +257,36 @@ class DashboardWindow:
 
         actions = ttk.Frame(outer)
         actions.pack(fill="x")
-        ttk.Button(actions, text="Complete", style="Accent.TButton", command=lambda: self._action("complete")).pack(side="left")
-        ttk.Button(actions, text=f"Snooze {SNOOZE_MINUTES} min", command=lambda: self._action("snooze")).pack(side="left", padx=8)
-        ttk.Button(actions, text="Skip", command=lambda: self._action("skip")).pack(side="left")
+        ttk.Button(
+            actions,
+            text="Complete",
+            style="Accent.TButton",
+            command=lambda: self._action("complete"),
+        ).pack(side="left")
+
+        ttk.Button(
+            actions,
+            text=f"Snooze {SNOOZE_MINUTES} min",
+            command=lambda: self._action("snooze"),
+        ).pack(side="left", padx=8)
+
+        ttk.Button(
+            actions,
+            text="Skip",
+            command=lambda: self._action("skip"),
+        ).pack(side="left")
+
+        ttk.Button(
+            actions,
+            text="Move earlier ↑",
+            command=lambda: self._move_selected(-1),
+        ).pack(side="left", padx=(18, 4))
+
+        ttk.Button(
+            actions,
+            text="Move later ↓",
+            command=lambda: self._move_selected(1),
+        ).pack(side="left")
         ttk.Label(actions, text="Closing this window keeps the app running in the system tray.", style="Muted.TLabel").pack(side="right")
 
         apply_window_theme(self.window)
@@ -299,6 +326,49 @@ class DashboardWindow:
         self.summary.configure(
             text=f"{window_text}   •   {counts['completed']}/{counts['total']} completed   •   {counts['skipped']} skipped"
         )
+
+    def _move_selected(self, direction: int) -> None:
+        selection = self.table.selection()
+
+        if not selection:
+            messagebox.showinfo(
+                "Select a reminder",
+                "Select an upcoming reminder first.",
+                parent=self.window,
+            )
+            return
+
+        reminder_id = int(selection[0])
+
+        try:
+            moved = self.database.move_daily_reminder(
+                reminder_id,
+                direction,
+            )
+        except (ValueError, KeyError) as exc:
+            messagebox.showwarning(
+                "Couldn't move reminder",
+                str(exc),
+                parent=self.window,
+            )
+            return
+
+        if not moved:
+            messagebox.showinfo(
+                "Can't move further",
+                "That reminder is already at the edge of the upcoming schedule.",
+                parent=self.window,
+            )
+            return
+
+        self.refresh()
+
+        # Keep the same reminder selected after the table is reordered.
+        item_id = str(reminder_id)
+        if self.table.exists(item_id):
+            self.table.selection_set(item_id)
+            self.table.focus(item_id)
+            self.table.see(item_id)
 
     def _action(self, action: str) -> None:
         selection = self.table.selection()

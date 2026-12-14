@@ -613,6 +613,199 @@ class Database:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def move_daily_reminder(
+        self,
+        reminder_id: int,
+        direction: int,
+        now: datetime | None = None,
+    ) -> bool:
+        """Swap an upcoming reminder with its adjacent upcoming reminder.
+
+        direction is -1 for earlier and +1 for later. Only future pending
+        reminders can be moved. The complete remaining schedule is validated
+        before either time is changed.
+        """
+        if direction not in (-1, 1):
+            raise ValueError("Direction must be -1 (earlier) or 1 (later).")
+
+        now = now or datetime.now()
+        date_text = self._date_text(now.date())
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+
+            plan = connection.execute(
+                "SELECT * FROM daily_plans WHERE plan_date=?",
+                (date_text,),
+            ).fetchone()
+
+            if plan is None:
+                raise ValueError("There is no schedule for today.")
+
+            reminders = connection.execute(
+                """SELECT * FROM reminders
+                   WHERE plan_date=? AND status='pending'
+                   ORDER BY scheduled_at, id""",
+                (date_text,),
+            ).fetchall()
+
+            # Only future reminders can be manually reordered.
+            upcoming = [
+                dict(row) for row in reminders
+                if datetime.fromisoformat(row["scheduled_at"]) > now
+            ]
+
+            selected_index = next(
+                (i for i, item in enumerate(upcoming)
+                 if int(item["id"]) == int(reminder_id)),
+                None,
+            )
+
+            if selected_index is None:
+                raise ValueError(
+                    "Select an upcoming scheduled reminder. "
+                    "Reminders that are due or already completed cannot be moved."
+                )
+
+            other_index = selected_index + direction
+            if not 0 <= other_index < len(upcoming):
+                return False
+
+            first = upcoming[selected_index]
+            second = upcoming[other_index]
+
+            first_time = first["scheduled_at"]
+            second_time = second["scheduled_at"]
+
+            # Swap the two actual notification times.
+            first["scheduled_at"], second["scheduled_at"] = second_time, first_time
+
+            busy_rows = connection.execute(
+                """SELECT start_minute, end_minute
+                   FROM busy_periods WHERE plan_date=?""",
+                (date_text,),
+            ).fetchall()
+            busy_periods = [
+                (int(row["start_minute"]), int(row["end_minute"]))
+                for row in busy_rows
+            ]
+
+            def minute_of_day(value: datetime) -> int:
+                return value.hour * 60 + value.minute
+
+            # Every remaining reminder must still fit inside the available day
+            # and must not overlap a busy period.
+            for item in upcoming:
+                scheduled = datetime.fromisoformat(item["scheduled_at"])
+                start = minute_of_day(scheduled)
+                end = start + max(1, int(item["duration_minutes"]))
+
+                if start < int(plan["day_start"]) or end > int(plan["day_end"]):
+                    raise ValueError(
+                        f"{item['name']} would fall outside your available day."
+                    )
+
+                if any(start < busy_end and end > busy_start
+                       for busy_start, busy_end in busy_periods):
+                    raise ValueError(
+                        f"{item['name']} would overlap one of your busy periods."
+                    )
+
+            # Preserve the configured minimum gap between reminder start times.
+            ordered = sorted(
+                upcoming,
+                key=lambda item: (
+                    datetime.fromisoformat(item["scheduled_at"]),
+                    int(item["id"]),
+                ),
+            )
+            minimum_gap = int(plan["min_gap_minutes"])
+            for previous, following in zip(ordered, ordered[1:]):
+                difference = (
+                    datetime.fromisoformat(following["scheduled_at"])
+                    - datetime.fromisoformat(previous["scheduled_at"])
+                ).total_seconds() / 60
+
+                if difference < minimum_gap:
+                    raise ValueError(
+                        f"This move would break your {minimum_gap}-minute minimum gap."
+                    )
+
+            # Preserve recovery spacing between tasks using the same recovery group.
+            for index, first_item in enumerate(ordered):
+                first_group = str(first_item["recovery_group"] or "").strip().casefold()
+                if not first_group:
+                    continue
+
+                first_at = datetime.fromisoformat(first_item["scheduled_at"])
+                for second_item in ordered[index + 1:]:
+                    second_group = str(second_item["recovery_group"] or "").strip().casefold()
+                    if first_group != second_group:
+                        continue
+
+                    second_at = datetime.fromisoformat(second_item["scheduled_at"])
+                    required_hours = max(
+                        float(first_item["recovery_hours"] or 0),
+                        float(second_item["recovery_hours"] or 0),
+                    )
+                    if (second_at - first_at).total_seconds() < required_hours * 3600:
+                        raise ValueError(
+                            "This move would break the recovery period between "
+                            f"{first_item['name']} and {second_item['name']}."
+                        )
+
+            # Also respect recovery periods from work completed in the last seven days.
+            since = (now - timedelta(hours=168)).isoformat(timespec="seconds")
+            completed_rows = connection.execute(
+                """SELECT recovery_group, recovery_hours, completed_at
+                   FROM reminders
+                   WHERE status='completed'
+                     AND completed_at>=? AND recovery_group<>''
+
+                   UNION ALL
+
+                   SELECT recovery_group, recovery_hours, completed_at
+                   FROM activity_sessions
+                   WHERE reminder_id IS NULL
+                     AND completed_at>=? AND recovery_group<>''""",
+                (since, since),
+            ).fetchall()
+
+            for item in upcoming:
+                group = str(item["recovery_group"] or "").strip().casefold()
+                if not group:
+                    continue
+
+                scheduled = datetime.fromisoformat(item["scheduled_at"])
+                for session in completed_rows:
+                    if str(session["recovery_group"]).strip().casefold() != group:
+                        continue
+
+                    completed_at = datetime.fromisoformat(session["completed_at"])
+                    if completed_at > scheduled:
+                        continue
+
+                    recovery_hours = max(
+                        float(item["recovery_hours"] or 0),
+                        float(session["recovery_hours"] or 0),
+                    )
+                    if scheduled - completed_at < timedelta(hours=recovery_hours):
+                        raise ValueError(
+                            f"{item['name']} would be too soon after recently "
+                            "completed work in the same recovery group."
+                        )
+
+            connection.execute(
+                "UPDATE reminders SET scheduled_at=? WHERE id=?",
+                (second_time, int(first["id"])),
+            )
+            connection.execute(
+                "UPDATE reminders SET scheduled_at=? WHERE id=?",
+                (first_time, int(second["id"])),
+            )
+
+        return True
+
     def get_completed_task_template_ids(self, plan_date: date) -> set[int]:
         """Return task templates completed through reminders or manual logs on a day."""
         start_text = datetime.combine(plan_date, datetime.min.time()).isoformat(timespec="seconds")

@@ -76,6 +76,7 @@ This means updating or replacing the project folder will not normally delete you
 - Overlapping busy periods are merged.
 - If the requested number of reminders cannot fit, the app creates a smaller valid schedule and tells you.
 - A reminder that is more than 25 minutes overdue when the app next checks is marked as missed rather than being delivered unexpectedly much later.
+- Upcoming reminders can be manually reordered using Move earlier and Move later. This swaps their scheduled notification times while preserving availability, minimum-gap and recovery constraints.
 
 ## Run the scheduler tests
 

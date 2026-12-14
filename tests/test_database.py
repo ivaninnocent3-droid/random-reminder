@@ -117,6 +117,136 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(due[0]["status"], "pending")  # The returned row is the pre-update snapshot.
         self.assertEqual(self.database.get_reminders(today)[0]["status"], "notified")
 
+    def test_daily_reminders_can_swap_times(self) -> None:
+        day = date(2026, 12, 10)
+        now = datetime(2026, 12, 10, 8, 0)
+
+        first_id = self.database.add_task(
+            "Task A", "First test task.", "Test", 5, 1.0
+        )
+        second_id = self.database.add_task(
+            "Task B", "Second test task.", "Test", 5, 1.0
+        )
+
+        tasks = {
+            task.id: task for task in self.database.get_enabled_tasks()
+        }
+
+        self.database.save_day_plan(
+            day,
+            8 * 60,
+            22 * 60,
+            2,
+            60,
+            [],
+            [
+                ScheduledTask(datetime(2026, 12, 10, 12, 0), tasks[first_id]),
+                ScheduledTask(datetime(2026, 12, 10, 14, 0), tasks[second_id]),
+            ],
+        )
+
+        reminders = self.database.get_reminders(day)
+        first_reminder = next(r for r in reminders if r["template_id"] == first_id)
+        second_reminder = next(r for r in reminders if r["template_id"] == second_id)
+
+        moved = self.database.move_daily_reminder(
+            int(second_reminder["id"]),
+            -1,
+            now,
+        )
+
+        self.assertTrue(moved)
+
+        updated = self.database.get_reminders(day)
+        first_updated = next(r for r in updated if r["id"] == first_reminder["id"])
+        second_updated = next(r for r in updated if r["id"] == second_reminder["id"])
+
+        self.assertEqual(first_updated["scheduled_at"], "2026-12-10T14:00:00")
+        self.assertEqual(second_updated["scheduled_at"], "2026-12-10T12:00:00")
+
+    def test_daily_reminder_cannot_move_past_schedule_boundary(self) -> None:
+        day = date(2026, 12, 10)
+        task_id = self.database.add_task(
+            "Task A", "A test task.", "Test", 5, 1.0
+        )
+        task = next(
+            task for task in self.database.get_enabled_tasks()
+            if task.id == task_id
+        )
+
+        self.database.save_day_plan(
+            day,
+            8 * 60,
+            22 * 60,
+            1,
+            60,
+            [],
+            [ScheduledTask(datetime(2026, 12, 10, 12, 0), task)],
+        )
+
+        reminder = self.database.get_reminders(day)[0]
+
+        moved = self.database.move_daily_reminder(
+            int(reminder["id"]),
+            -1,
+            datetime(2026, 12, 10, 8, 0),
+        )
+
+        self.assertFalse(moved)
+
+    def test_daily_reminder_swap_rejects_busy_period_overlap(self) -> None:
+        day = date(2026, 12, 10)
+        now = datetime(2026, 12, 10, 8, 0)
+
+        long_task_id = self.database.add_task(
+            "Long task", "A longer test task.", "Test", 30, 1.0
+        )
+        short_task_id = self.database.add_task(
+            "Short task", "A shorter test task.", "Test", 5, 1.0
+        )
+
+        tasks = {
+            task.id: task for task in self.database.get_enabled_tasks()
+        }
+
+        self.database.save_day_plan(
+            day,
+            8 * 60,
+            22 * 60,
+            2,
+            45,
+            [BusyPeriod(13 * 60 + 15, 13 * 60 + 45, "Appointment")],
+            [
+                ScheduledTask(
+                    datetime(2026, 12, 10, 12, 0),
+                    tasks[long_task_id],
+                ),
+                ScheduledTask(
+                    datetime(2026, 12, 10, 13, 0),
+                    tasks[short_task_id],
+                ),
+            ],
+        )
+
+        reminders = self.database.get_reminders(day)
+        long_reminder = next(
+            r for r in reminders if r["template_id"] == long_task_id
+        )
+
+        with self.assertRaisesRegex(ValueError, "busy periods"):
+            self.database.move_daily_reminder(
+                int(long_reminder["id"]),
+                1,
+                now,
+            )
+
+        # The failed move must leave both original times unchanged.
+        unchanged = self.database.get_reminders(day)
+        self.assertEqual(
+            [r["scheduled_at"] for r in unchanged],
+            ["2026-12-10T12:00:00", "2026-12-10T13:00:00"],
+        )
+
 
 
     def test_task_priority_order_can_be_rearranged_and_new_tasks_append(self) -> None:
