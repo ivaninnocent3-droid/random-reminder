@@ -156,7 +156,7 @@ class AvailabilityWindow:
             if day_start >= day_end:
                 raise ValueError("Your day must end after it starts.")
             if not 1 <= count <= 15:
-                raise ValueError("Choose between 1 and 8 tasks.")
+                raise ValueError("Choose between 1 and 15 tasks.")
             if not 15 <= gap <= 240:
                 raise ValueError("Choose a minimum gap between 15 and 240 minutes.")
             for period in self.busy_periods:

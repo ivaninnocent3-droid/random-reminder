@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from unittest.mock import patch
 import random
 import unittest
 from datetime import date
@@ -175,6 +176,202 @@ class SchedulerTests(unittest.TestCase):
             }],
         )
         self.assertEqual(len(result), 1)
+
+    def test_reschedule_spreads_reminders_across_full_remaining_day(self) -> None:
+        """Rescheduling should not cluster everything near the beginning."""
+        day_start = 16 * 60 + 40
+        day_end = 23 * 60 + 59
+
+        tasks = [
+            Task(
+                100 + priority,
+                f"Task {priority}",
+                "Test task",
+                "general",
+                2,
+                1.0,
+                priority=priority,
+            )
+            for priority in range(1, 6)
+        ]
+
+        result = generate_schedule(
+            date(2026, 12, 14),
+            day_start,
+            day_end,
+            [],
+            tasks,
+            task_count=5,
+            min_gap_minutes=50,
+            rng=random.Random(1),
+            max_attempts=100,
+            prioritise_importance=True,
+        )
+
+        self.assertEqual(len(result), 5)
+
+        minutes = [
+            item.scheduled_at.hour * 60
+            + item.scheduled_at.minute
+            for item in result
+        ]
+
+        available_length = day_end - day_start
+
+        # The first reminder should not be pushed too far into the day.
+        self.assertLessEqual(
+            minutes[0],
+            day_start + available_length * 0.25,
+        )
+
+        # The final reminder should not leave a huge empty period.
+        self.assertGreaterEqual(
+            minutes[-1],
+            day_start + available_length * 0.75,
+        )
+
+        self.assertTrue(
+            all(
+                later - earlier >= 50
+                for earlier, later in zip(
+                    minutes,
+                    minutes[1:],
+                )
+            )
+        )
+
+    def test_spreading_uses_available_time_around_busy_periods(self) -> None:
+        """A long busy period should not distort reminder distribution."""
+        tasks = [
+            Task(
+                200 + priority,
+                f"Task {priority}",
+                "Test task",
+                "general",
+                2,
+                1.0,
+                priority=priority,
+            )
+            for priority in range(1, 5)
+        ]
+
+        result = generate_schedule(
+            date(2026, 12, 14),
+            8 * 60,
+            20 * 60,
+            [
+                BusyPeriod(
+                    10 * 60,
+                    16 * 60,
+                    "Unavailable",
+                )
+            ],
+            tasks,
+            task_count=4,
+            min_gap_minutes=60,
+            rng=random.Random(2),
+            max_attempts=100,
+            prioritise_importance=True,
+        )
+
+        self.assertEqual(len(result), 4)
+
+        minutes = [
+            item.scheduled_at.hour * 60
+            + item.scheduled_at.minute
+            for item in result
+        ]
+
+        # At least one reminder should be before the busy period.
+        self.assertTrue(
+            any(minute < 10 * 60 for minute in minutes)
+        )
+
+        # Reminders should also be distributed through the later period.
+        self.assertGreaterEqual(
+            sum(minute >= 16 * 60 for minute in minutes),
+            2,
+        )
+
+        self.assertGreater(minutes[-1], 18 * 60)
+
+    def test_scheduler_retries_alternative_task_combinations(self) -> None:
+        """A failed task combination should not immediately reduce the count."""
+        long_a = Task(
+            301,
+            "Long A",
+            "Long task",
+            "general",
+            40,
+            1.0,
+            priority=1,
+        )
+
+        long_b = Task(
+            302,
+            "Long B",
+            "Long task",
+            "general",
+            40,
+            1.0,
+            priority=2,
+        )
+
+        short_task = Task(
+            303,
+            "Short task",
+            "Short task",
+            "general",
+            1,
+            1.0,
+            priority=3,
+        )
+
+        selection_calls = 0
+
+        def choose_combination(
+            available_tasks,
+            count,
+            rng,
+            *,
+            prioritise_importance=False,
+        ):
+            nonlocal selection_calls
+            selection_calls += 1
+
+            # The first combination cannot fit both long tasks.
+            if selection_calls == 1:
+                return [long_a, long_b]
+
+            # An alternative combination can fit both tasks.
+            return [long_a, short_task]
+
+        with patch(
+            "scheduler.choose_tasks",
+            side_effect=choose_combination,
+        ):
+            result = generate_schedule(
+                date(2026, 12, 14),
+                9 * 60,
+                10 * 60 + 10,
+                [],
+                [long_a, long_b, short_task],
+                task_count=2,
+                min_gap_minutes=60,
+                rng=random.Random(4),
+                max_attempts=50,
+                prioritise_importance=True,
+            )
+
+        self.assertGreater(selection_calls, 1)
+        self.assertEqual(len(result), 2)
+
+        self.assertEqual(
+            {item.task.name for item in result},
+            {"Long A", "Short task"},
+        )
+
+
 
 
 if __name__ == "__main__":

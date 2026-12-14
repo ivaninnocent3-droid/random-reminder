@@ -196,6 +196,64 @@ def _tasks_conflict(first: Task, first_minute: int, second: Task, second_minute:
     recovery_minutes = int(max(first.recovery_hours, second.recovery_hours) * 60)
     return recovery_minutes > 0 and abs(first_minute - second_minute) < recovery_minutes
 
+def _free_time_position(
+    minute: float,
+    free: Sequence[tuple[int, int]],
+) -> float:
+    """Convert a clock time into elapsed time across only available intervals.
+
+    Busy periods are removed from the timeline. For example, 09:00–10:00
+    followed by 16:00–18:00 is treated as three hours of available time,
+    rather than nine hours of clock time.
+    """
+    elapsed = 0.0
+
+    for start, end in free:
+        if start <= minute <= end:
+            return elapsed + minute - start
+
+        elapsed += end - start
+
+    raise ValueError(f"Time {minute} is outside the available intervals.")
+
+
+def _schedule_spread_score(
+    result: Sequence[ScheduledTask],
+    free: Sequence[tuple[int, int]],
+) -> float:
+    """Score how evenly reminders cover the available time.
+
+    Each reminder is represented by its midpoint. The ideal positions are
+    evenly distributed across all available time, including the edges.
+    Higher scores represent better distribution.
+    """
+    if not result:
+        return float("-inf")
+
+    total_available = sum(end - start for start, end in free)
+
+    positions = sorted(
+        _free_time_position(
+            item.scheduled_at.hour * 60
+            + item.scheduled_at.minute
+            + max(1, item.task.duration_minutes) / 2,
+            free,
+        )
+        for item in result
+    )
+
+    ideal_positions = [
+        (index + 0.5) * total_available / len(positions)
+        for index in range(len(positions))
+    ]
+
+    squared_errors = [
+        (actual - ideal) ** 2
+        for actual, ideal in zip(positions, ideal_positions)
+    ]
+
+    return -sum(squared_errors) / len(squared_errors)
+
 
 def generate_schedule(
     plan_date: date,
@@ -212,171 +270,297 @@ def generate_schedule(
     recent_sessions: Sequence[dict] = (),
     prioritise_importance: bool = False,
 ) -> list[ScheduledTask]:
-    """Generate a random schedule that avoids busy periods and minimum-gap conflicts.
+    """Generate a random schedule that respects availability and recovery.
 
-    Candidate reminder times are considered in five-minute increments by default.
-    A bounded randomised search keeps setup responsive even when the requested
-    count cannot fit. In that case the largest smaller schedule found is returned.
+    The scheduler:
+    - Distributes reminders across the complete available day.
+    - Treats busy periods as removed time when measuring distribution.
+    - Explores alternative task combinations before reducing the count.
+    - Prefers higher-priority tasks when rescheduling.
+    - Uses bounded randomised attempts to keep scheduling responsive.
     """
     if rng is None:
         rng = random.Random()
+
     if task_count < 0:
         raise ValueError("Task count cannot be negative.")
+
     if min_gap_minutes < 0:
         raise ValueError("Minimum gap cannot be negative.")
+
     if granularity_minutes <= 0:
         raise ValueError("Time granularity must be positive.")
+
     if max_attempts <= 0:
         raise ValueError("Search attempts must be positive.")
+
     if not tasks or task_count == 0:
         return []
 
     free = available_intervals(day_start, day_end, busy_periods)
+
     if not free:
         return []
 
-    # Keep only activities that have at least one feasible candidate time after
-    # accounting for recently completed work and their recovery requirements.
+    day_origin = datetime.combine(plan_date, datetime.min.time())
+
+    # ---------------------------------------------------------
+    # Build the possible start times for every task.
+    # This only needs to be done once because availability and
+    # recent activity do not change during schedule generation.
+    # ---------------------------------------------------------
+
     available_tasks: list[Task] = []
+
+    candidate_lookup: dict[int, list[int]] = {}
+    position_lookup: dict[int, dict[int, float]] = {}
+
     for task in tasks:
         duration = max(1, task.duration_minutes)
-        has_candidate = False
+        candidates: list[int] = []
+
         for free_start, free_end in free:
-            first = ((free_start + granularity_minutes - 1) // granularity_minutes) * granularity_minutes
+            first = (
+                (free_start + granularity_minutes - 1)
+                // granularity_minutes
+            ) * granularity_minutes
+
             latest_start = free_end - duration
+
             if first > latest_start:
                 continue
-            for minute in range(first, latest_start + 1, granularity_minutes):
-                at = datetime.combine(plan_date, datetime.min.time()).replace(
-                    hour=minute // 60, minute=minute % 60
-                )
-                if not _session_conflicts(task, at, recent_sessions):
-                    has_candidate = True
-                    break
-            if has_candidate:
-                break
-        if has_candidate:
-            available_tasks.append(task)
 
-    selected_tasks = choose_tasks(
-        available_tasks, task_count, rng, prioritise_importance=prioritise_importance
-    )
-    if not selected_tasks:
+            for minute in range(
+                first,
+                latest_start + 1,
+                granularity_minutes,
+            ):
+                at = day_origin + timedelta(minutes=minute)
+
+                if not _session_conflicts(task, at, recent_sessions):
+                    candidates.append(minute)
+
+        if candidates:
+            task_key = id(task)
+
+            available_tasks.append(task)
+            candidate_lookup[task_key] = candidates
+
+            # Precalculate where each possible reminder falls on the
+            # available-time timeline.
+            position_lookup[task_key] = {
+                minute: _free_time_position(
+                    minute + duration / 2,
+                    free,
+                )
+                for minute in candidates
+            }
+
+    if not available_tasks:
         return []
 
+    total_available_minutes = sum(
+        end - start for start, end in free
+    )
+
     required_gap = max(1, min_gap_minutes)
-    best_result: list[ScheduledTask] = []
-    best_spread_score = float("-inf")
 
-    # Try the full requested count first, then progressively fewer tasks if needed.
-    for wanted in range(len(selected_tasks), 0, -1):
-        best_result = []
+    # Try the requested number first, then progressively fewer tasks.
+    for wanted in range(
+        min(task_count, len(available_tasks)),
+        0,
+        -1,
+    ):
+        best_result: list[ScheduledTask] = []
         best_spread_score = float("-inf")
-        subset = selected_tasks[:wanted]
-        candidates_by_index: dict[int, list[int]] = {}
-        possible = True
+        best_priority_key: tuple[int, ...] | None = None
 
-        for index, task in enumerate(subset):
-            duration = max(1, task.duration_minutes)
-            candidates: list[int] = []
-            for free_start, free_end in free:
-                first = ((free_start + granularity_minutes - 1) // granularity_minutes) * granularity_minutes
-                latest_start = free_end - duration
-                if first <= latest_start:
-                    candidates.extend(
-                        minute for minute in range(first, latest_start + 1, granularity_minutes)
-                        if not _session_conflicts(
-                            task,
-                            datetime.combine(plan_date, datetime.min.time()).replace(
-                                hour=minute // 60, minute=minute % 60
-                            ),
-                            recent_sessions,
-                        )
+        # Each attempt can explore a different combination of tasks.
+        for attempt in range(max_attempts):
+
+            # The first attempt uses strict priority-based selection.
+            # Subsequent attempts explore weighted alternatives, allowing
+            # other combinations to be considered if the first is infeasible.
+            subset = choose_tasks(
+                available_tasks,
+                wanted,
+                rng,
+                prioritise_importance=(
+                    prioritise_importance and attempt == 0
+                ),
+            )
+
+            if len(subset) != wanted:
+                continue
+
+            # When rescheduling, retain the importance order.
+            # Python's stable sort preserves the random ordering of ties.
+            if prioritise_importance:
+                subset.sort(
+                    key=lambda task: int(
+                        getattr(task, "priority", 100)
                     )
-            if not candidates:
-                possible = False
-                break
-            candidates_by_index[index] = candidates
+                )
 
-        if not possible:
-            continue
+                priority_key = tuple(
+                    int(getattr(task, "priority", 100))
+                    for task in subset
+                )
+            else:
+                priority_key = ()
 
-        # For a reschedule, higher-importance tasks are placed first. Otherwise,
-        # place the most constrained tasks first to maximise the number that fit.
-        for _attempt in range(max_attempts):
+            candidates_by_index = {
+                index: candidate_lookup[id(task)]
+                for index, task in enumerate(subset)
+            }
+
+            # -------------------------------------------------
+            # Decide which task to place first.
+            # -------------------------------------------------
+
             task_order = list(range(len(subset)))
-            rng.shuffle(task_order)
+
             if prioritise_importance:
                 task_order.sort(
                     key=lambda index: (
-                        int(getattr(subset[index], "priority", 100)),
+                        int(
+                            getattr(
+                                subset[index],
+                                "priority",
+                                100,
+                            )
+                        ),
                         len(candidates_by_index[index]),
                     )
                 )
+
+                priority_order = sorted(
+                    range(len(subset)),
+                    key=lambda index: int(
+                        getattr(
+                            subset[index],
+                            "priority",
+                            100,
+                        )
+                    ),
+                )
+
+                # Higher-priority tasks receive earlier target positions.
+                slot_by_task = [0] * wanted
+
+                for slot, task_index in enumerate(priority_order):
+                    slot_by_task[task_index] = slot
+
             else:
-                task_order.sort(key=lambda index: len(candidates_by_index[index]))
+                # For normal schedules, randomly assign tasks to target
+                # positions so that the task ordering varies.
+                task_order.sort(
+                    key=lambda index: len(
+                        candidates_by_index[index]
+                    )
+                )
+
+                slot_by_task = list(range(wanted))
+                rng.shuffle(slot_by_task)
+
+            # -------------------------------------------------
+            # Attempt to place every selected task.
+            # -------------------------------------------------
+
             assigned: dict[int, int] = {}
             success = True
 
             for task_index in task_order:
+                task = subset[task_index]
+
                 available = [
                     minute
                     for minute in candidates_by_index[task_index]
                     if all(
                         abs(minute - other) >= required_gap
-                        and not _tasks_conflict(subset[task_index], minute, subset[other_index], other)
+                        and not _tasks_conflict(
+                            task,
+                            minute,
+                            subset[other_index],
+                            other,
+                        )
                         for other_index, other in assigned.items()
                     )
                 ]
+
                 if not available:
                     success = False
                     break
-                if prioritise_importance:
-                    # Give higher-ranked tasks an earlier window, while retaining
-                    # some randomness instead of always choosing the first slot.
-                    early_window = available[:max(1, min(12, (len(available) + 3) // 4))]
-                    assigned[task_index] = rng.choice(early_window)
-                else:
-                    assigned[task_index] = rng.choice(available)
 
-            if success:
-                result = [
-                    ScheduledTask(
-                        datetime.combine(plan_date, datetime.min.time()).replace(
-                            hour=minute // 60, minute=minute % 60
-                        ),
-                        subset[index],
-                    )
-                    for index, minute in assigned.items()
-                ]
-                result.sort(key=lambda item: item.scheduled_at)
+                # Give this task an evenly distributed target position.
+                target_position = (
+                    (slot_by_task[task_index] + 0.5)
+                    * total_available_minutes
+                    / wanted
+                )
 
-                # Measure how evenly the reminders are distributed.
-                times = [
-                    item.scheduled_at.hour * 60 + item.scheduled_at.minute
-                    for item in result
+                task_positions = position_lookup[id(task)]
+
+                # Prefer times closest to the target position, but retain
+                # some randomness by choosing from the nearest candidates.
+                ranked = sorted(
+                    available,
+                    key=lambda minute: abs(
+                        task_positions[minute] - target_position
+                    ),
+                )
+
+                selection_window = ranked[
+                    :min(12, len(ranked))
                 ]
 
-                if len(times) == 1:
-                    spread_score = 0
+                assigned[task_index] = rng.choice(selection_window)
+
+            if not success:
+                continue
+
+            # -------------------------------------------------
+            # Build and score the completed schedule.
+            # -------------------------------------------------
+
+            result = [
+                ScheduledTask(
+                    day_origin + timedelta(minutes=minute),
+                    subset[index],
+                )
+                for index, minute in assigned.items()
+            ]
+
+            result.sort(
+                key=lambda item: item.scheduled_at
+            )
+
+            spread_score = _schedule_spread_score(
+                result,
+                free,
+            )
+
+            # When rescheduling, importance takes precedence over
+            # distribution. Among equally important combinations,
+            # choose the most evenly distributed schedule.
+            better = not best_result
+
+            if best_result:
+                if (
+                    prioritise_importance
+                    and priority_key != best_priority_key
+                ):
+                    better = priority_key < best_priority_key
                 else:
-                    gaps = [
-                        times[i + 1] - times[i]
-                        for i in range(len(times) - 1)
-                    ]
+                    better = spread_score > best_spread_score
 
-                    average_gap = sum(gaps) / len(gaps)
-                    variance = sum(
-                        (gap - average_gap) ** 2 for gap in gaps
-                    ) / len(gaps)
+            if better:
+                best_result = result
+                best_spread_score = spread_score
+                best_priority_key = priority_key
 
-                    spread_score = -variance
-
-                if spread_score > best_spread_score:
-                    best_spread_score = spread_score
-                    best_result = result
-
+        # Return the best schedule for the largest feasible task count.
         if best_result:
             return best_result
 
-    return best_result
+    return []
