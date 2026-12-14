@@ -73,7 +73,7 @@ class AvailabilityWindow:
         settings_row = ttk.Frame(settings_frame)
         settings_row.pack(fill="x")
         ttk.Label(settings_row, text="Tasks today").pack(side="left")
-        tk.Spinbox(settings_row, from_=1, to=8, width=5, textvariable=self.task_count).pack(side="left", padx=(7, 22))
+        tk.Spinbox(settings_row, from_=1, to=15, width=5, textvariable=self.task_count).pack(side="left", padx=(7, 22))
         ttk.Label(settings_row, text="Minimum gap (minutes)").pack(side="left")
         tk.Spinbox(settings_row, from_=15, to=240, increment=5, width=6, textvariable=self.min_gap).pack(side="left", padx=7)
 
@@ -155,7 +155,7 @@ class AvailabilityWindow:
             gap = int(self.min_gap.get())
             if day_start >= day_end:
                 raise ValueError("Your day must end after it starts.")
-            if not 1 <= count <= 8:
+            if not 1 <= count <= 15:
                 raise ValueError("Choose between 1 and 8 tasks.")
             if not 15 <= gap <= 240:
                 raise ValueError("Choose a minimum gap between 15 and 240 minutes.")
@@ -758,12 +758,6 @@ class DashboardWindow:
             command=self._edit_selected,
         ).pack(side="left", padx=(8, 0))
 
-        ttk.Button(
-            management,
-            text="Unskip selected",
-            command=self._unskip_selected,
-        ).pack(side="left", padx=(8, 0))
-
         # Existing reminder actions.
         actions = ttk.Frame(outer)
         actions.pack(fill="x")
@@ -781,11 +775,12 @@ class DashboardWindow:
             command=lambda: self._action("snooze"),
         ).pack(side="left", padx=8)
 
-        ttk.Button(
+        self.skip_button = ttk.Button(
             actions,
             text="Skip",
             command=lambda: self._action("skip"),
-        ).pack(side="left")
+        )
+        self.skip_button.pack(side="left")
 
         ttk.Button(
             actions,
@@ -810,6 +805,9 @@ class DashboardWindow:
         self.window.lift()
 
     def refresh(self) -> None:
+        selection = self.table.selection()
+        selected_id = selection[0] if selection else None
+        
         today = date.today()
         plan = self.database.get_plan(today)
 
@@ -834,6 +832,10 @@ class DashboardWindow:
         }
 
         for reminder in reminders:
+            if selected_id is not None and self.table.exists(selected_id):
+                self.table.selection_set(selected_id)
+                self.table.focus(selected_id)
+            
             scheduled = datetime.fromisoformat(
                 reminder["scheduled_at"]
             )
@@ -868,6 +870,7 @@ class DashboardWindow:
                 f"{counts['skipped']} skipped"
             )
         )
+        self._update_skip_button()
 
     def _selected_reminder(self) -> dict | None:
         selection = self.table.selection()
@@ -893,6 +896,30 @@ class DashboardWindow:
             return None
 
         return reminder
+
+    def _update_skip_button(self) -> None:
+        """Show Skip or Unskip depending on the selected reminder."""
+        selection = self.table.selection()
+
+        if not selection:
+            self.skip_button.configure(
+                text="Skip",
+                command=lambda: self._action("skip"),
+            )
+            return
+
+        reminder = self.database.get_reminder(int(selection[0]))
+
+        if reminder is not None and reminder["status"] == "skipped":
+            self.skip_button.configure(
+                text="Unskip",
+                command=self._unskip_selected,
+            )
+        else:
+            self.skip_button.configure(
+                text="Skip",
+                command=lambda: self._action("skip"),
+            )
 
     def _add_reminder(self) -> None:
         if self.database.get_plan(date.today()) is None:
@@ -1079,6 +1106,10 @@ class TaskManagerWindow:
         scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self.table.yview)
         scroll.pack(side="right", fill="y")
         self.table.configure(yscrollcommand=scroll.set)
+        self.table.bind(
+            "<<TreeviewSelect>>",
+            lambda _event: self._update_skip_button(),
+        )
         self.table.bind("<Double-1>", lambda _event: self._edit_selected())
         self.table.bind("<<TreeviewSelect>>", lambda _event: self._update_selection_buttons())
 
