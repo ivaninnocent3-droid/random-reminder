@@ -206,6 +206,7 @@ class AvailabilityWindow:
         self.window.destroy()
 
 
+
 class DailyReminderEditor:
     """Dialog for adding or editing an individual reminder."""
 
@@ -234,8 +235,8 @@ class DailyReminderEditor:
         self.window.title(
             "Edit reminder" if self.is_editing else "Add reminder"
         )
-        self.window.geometry("540x590")
-        self.window.minsize(500, 540)
+        self.window.geometry("860x650")
+        self.window.minsize(780, 600)
         self.window.transient(parent)
         self.window.protocol("WM_DELETE_WINDOW", self.window.destroy)
 
@@ -264,7 +265,12 @@ class DailyReminderEditor:
         outer = ttk.Frame(self.window, padding=18)
         outer.pack(fill="both", expand=True)
 
-        heading = "Edit today's reminder" if self.is_editing else "Add to today's reminders"
+        heading = (
+            "Edit today's reminder"
+            if self.is_editing
+            else "Add to today's reminders"
+        )
+
         ttk.Label(
             outer,
             text=heading,
@@ -277,115 +283,164 @@ class DailyReminderEditor:
                 "Choose an existing task or create a one-off reminder. "
                 "Your existing schedule and recovery rules will still be respected."
             ),
-            wraplength=490,
+            wraplength=810,
         ).pack(anchor="w", pady=(5, 14))
 
-        task_frame = ttk.LabelFrame(
-            outer,
-            text="Reminder",
-            padding=10,
-        )
-        task_frame.pack(fill="x", pady=(0, 10))
+        # Main content: two side-by-side columns.
+        content = ttk.Frame(outer)
+        content.pack(fill="both", expand=True)
 
-        ttk.Label(task_frame, text="Task").pack(anchor="w")
+        content.columnconfigure(0, weight=3)
+        content.columnconfigure(1, weight=2)
+        content.rowconfigure(0, weight=1)
+
+        # ---------------------------------------------------------
+        # LEFT COLUMN: Reminder details
+        # ---------------------------------------------------------
+
+        task_frame = ttk.LabelFrame(
+            content,
+            text="Reminder details",
+            padding=12,
+        )
+        task_frame.grid(
+            row=0,
+            column=0,
+            sticky="nsew",
+            padx=(0, 8),
+        )
+
+        ttk.Label(task_frame, text="Choose a task").pack(anchor="w")
 
         choices = [self.CUSTOM_TASK, *self.tasks_by_label.keys()]
+
         self.task_box = ttk.Combobox(
             task_frame,
             textvariable=self.task_choice,
             values=choices,
             state="readonly",
         )
-        self.task_box.pack(fill="x", pady=(3, 10))
+        self.task_box.pack(fill="x", pady=(3, 12))
         self.task_box.bind(
             "<<ComboboxSelected>>",
             self._task_selected,
         )
 
         ttk.Label(task_frame, text="Name").pack(anchor="w")
+
         ttk.Entry(
             task_frame,
             textvariable=self.name,
-        ).pack(fill="x", pady=(3, 8))
+        ).pack(fill="x", pady=(3, 12))
 
         ttk.Label(task_frame, text="Description").pack(anchor="w")
+
         self.description = tk.Text(
             task_frame,
-            height=3,
+            height=6,
             wrap="word",
             font=("Segoe UI", 9),
         )
-        self.description.pack(fill="x", pady=(3, 8))
+        self.description.pack(fill="both", expand=True, pady=(3, 12))
 
         details = ttk.Frame(task_frame)
         details.pack(fill="x")
 
+        details.columnconfigure(0, weight=2)
+        details.columnconfigure(1, weight=1)
+
         ttk.Label(details, text="Category").grid(
-            row=0, column=0, sticky="w"
+            row=0,
+            column=0,
+            sticky="w",
         )
+
         ttk.Label(details, text="Duration (minutes)").grid(
-            row=0, column=1, sticky="w", padx=(12, 0)
+            row=0,
+            column=1,
+            sticky="w",
+            padx=(12, 0),
         )
 
         ttk.Entry(
             details,
             textvariable=self.category,
-            width=20,
-        ).grid(row=1, column=0, sticky="ew", pady=(3, 0))
+        ).grid(
+            row=1,
+            column=0,
+            sticky="ew",
+            pady=(3, 0),
+        )
 
         ttk.Entry(
             details,
             textvariable=self.duration,
-            width=12,
-        ).grid(row=1, column=1, sticky="ew", padx=(12, 0), pady=(3, 0))
+            width=10,
+        ).grid(
+            row=1,
+            column=1,
+            sticky="ew",
+            padx=(12, 0),
+            pady=(3, 0),
+        )
 
-        details.columnconfigure(0, weight=2)
-        details.columnconfigure(1, weight=1)
+        # ---------------------------------------------------------
+        # RIGHT COLUMN: Scheduling and optional settings
+        # ---------------------------------------------------------
+
+        right_column = ttk.Frame(content)
+        right_column.grid(
+            row=0,
+            column=1,
+            sticky="nsew",
+            padx=(8, 0),
+        )
+
+        right_column.columnconfigure(0, weight=1)
 
         recovery_frame = ttk.LabelFrame(
-            outer,
-            text="Optional tracking and recovery settings",
+            right_column,
+            text="Optional tracking and recovery",
             padding=10,
         )
-        recovery_frame.pack(fill="x", pady=(0, 10))
+        recovery_frame.pack(fill="x", pady=(0, 12))
 
-        recovery_row = ttk.Frame(recovery_frame)
-        recovery_row.pack(fill="x")
-
-        ttk.Label(recovery_row, text="Tracking unit").grid(
-            row=0, column=0, sticky="w"
-        )
-        ttk.Label(recovery_row, text="Recovery group").grid(
-            row=0, column=1, sticky="w", padx=(10, 0)
-        )
-        ttk.Label(recovery_row, text="Recovery hours").grid(
-            row=0, column=2, sticky="w", padx=(10, 0)
-        )
+        ttk.Label(
+            recovery_frame,
+            text="Tracking unit",
+        ).pack(anchor="w")
 
         ttk.Entry(
-            recovery_row,
+            recovery_frame,
             textvariable=self.tracking_unit,
-            width=13,
-        ).grid(row=1, column=0, sticky="ew", pady=(3, 0))
+        ).pack(fill="x", pady=(3, 8))
+
+        ttk.Label(
+            recovery_frame,
+            text="Recovery group",
+        ).pack(anchor="w")
 
         ttk.Entry(
-            recovery_row,
+            recovery_frame,
             textvariable=self.recovery_group,
-            width=15,
-        ).grid(row=1, column=1, sticky="ew", padx=(10, 0), pady=(3, 0))
+        ).pack(fill="x", pady=(3, 8))
+
+        ttk.Label(
+            recovery_frame,
+            text="Recovery hours",
+        ).pack(anchor="w")
 
         ttk.Entry(
-            recovery_row,
+            recovery_frame,
             textvariable=self.recovery_hours,
-            width=9,
-        ).grid(row=1, column=2, sticky="ew", padx=(10, 0), pady=(3, 0))
+        ).pack(fill="x", pady=(3, 0))
 
         time_frame = ttk.LabelFrame(
-            outer,
+            right_column,
             text="When should it happen?",
             padding=10,
         )
-        time_frame.pack(fill="x", pady=(0, 10))
+        time_frame.pack(fill="x")
 
         if self.is_editing:
             time_options = [
@@ -409,32 +464,33 @@ class DailyReminderEditor:
                 variable=self.time_mode,
                 value=option,
                 command=self._update_time_controls,
-            ).pack(anchor="w", pady=2)
-
-        time_entry_row = ttk.Frame(time_frame)
-        time_entry_row.pack(fill="x", pady=(5, 0))
+            ).pack(anchor="w", pady=3)
 
         ttk.Label(
-            time_entry_row,
+            time_frame,
             text="Time (24-hour HH:MM)",
-        ).pack(side="left")
+        ).pack(anchor="w", pady=(10, 3))
 
         self.time_entry = ttk.Entry(
-            time_entry_row,
+            time_frame,
             textvariable=self.specific_time,
-            width=10,
+            width=12,
         )
-        self.time_entry.pack(side="left", padx=(10, 0))
+        self.time_entry.pack(anchor="w")
+
+        # ---------------------------------------------------------
+        # BOTTOM: Save options and buttons
+        # ---------------------------------------------------------
 
         if not self.is_editing:
             ttk.Checkbutton(
                 outer,
                 text="Also save this custom reminder to Manage Tasks",
                 variable=self.save_as_task,
-            ).pack(anchor="w", pady=(0, 8))
+            ).pack(anchor="w", pady=(12, 0))
 
         buttons = ttk.Frame(outer)
-        buttons.pack(fill="x", side="bottom", pady=(10, 0))
+        buttons.pack(fill="x", side="bottom", pady=(12, 0))
 
         ttk.Button(
             buttons,
