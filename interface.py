@@ -737,6 +737,11 @@ class DashboardWindow:
         self.table.configure(yscrollcommand=scroll.set)
 
         self.table.bind(
+            "<<TreeviewSelect>>",
+            lambda _event: self._update_skip_button(),
+        )
+
+        self.table.bind(
             "<Double-1>",
             lambda _event: self._action("complete"),
         )
@@ -832,10 +837,11 @@ class DashboardWindow:
         }
 
         for reminder in reminders:
+
             if selected_id is not None and self.table.exists(selected_id):
                 self.table.selection_set(selected_id)
                 self.table.focus(selected_id)
-            
+
             scheduled = datetime.fromisoformat(
                 reminder["scheduled_at"]
             )
@@ -897,8 +903,9 @@ class DashboardWindow:
 
         return reminder
 
+
     def _update_skip_button(self) -> None:
-        """Show Skip or Unskip depending on the selected reminder."""
+        """Set the button according to the selected reminder's database status."""
         selection = self.table.selection()
 
         if not selection:
@@ -910,7 +917,16 @@ class DashboardWindow:
 
         reminder = self.database.get_reminder(int(selection[0]))
 
-        if reminder is not None and reminder["status"] == "skipped":
+        if reminder is None:
+            self.skip_button.configure(
+                text="Skip",
+                command=lambda: self._action("skip"),
+            )
+            return
+
+        status = reminder["status"]
+
+        if status == "skipped":
             self.skip_button.configure(
                 text="Unskip",
                 command=self._unskip_selected,
